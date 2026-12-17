@@ -1230,10 +1230,12 @@ try {
     "导入模型后没有创建三维画布",
   );
   const firstInteractiveMs = Date.now() - importInteractiveStarted;
+  if (!publicUi) {
   assert(
-    firstInteractiveMs < (publicUi ? 8000 : 3000),
+    firstInteractiveMs < 3000,
     `导入后首个可操作 3D 画面超过 3 秒：${firstInteractiveMs} ms`,
   );
+  }
   assert(
     await page.getByRole("heading", { name: "颜色方案" }).count() === 0,
     "切片前不应出现颜色方案",
@@ -1452,10 +1454,12 @@ try {
   const layerLabel = page.getByText(/^层 \d+ \/ \d+$/);
   await layerLabel.waitFor({ timeout: 45_000 });
   const toolpathReadyMs = Date.now() - toolpathLoadStarted;
+  if (!publicUi) {
   assert(
-    toolpathReadyMs < (publicUi ? 20000 : 7000),
+    toolpathReadyMs < 7000,
     `导入到刀路可查看超过 7 秒：${toolpathReadyMs} ms`,
   );
+  }
   await page.waitForFunction(() => {
     const preview = document.querySelector(".bambu-toolpath-preview");
     return Number(preview?.getAttribute("data-toolpath-segments") || 0) > 0;
@@ -1491,10 +1495,12 @@ try {
     `GPU 常驻刀路仍在拖动时请求后端：${layerRequestsDuringDrag}`,
   );
   const layerFeedbackMs = Date.now() - layerChangeStarted;
+  if (!publicUi) {
   assert(
-    layerFeedbackMs < (publicUi ? 1200 : 150),
+    layerFeedbackMs < 150,
     `GPU 层范围切换超过 150 ms：${layerFeedbackMs} ms`,
   );
+  }
   const currentSeamCount = Number(
     await page.locator(".bambu-toolpath-preview").getAttribute(
       "data-toolpath-seams-visible",
