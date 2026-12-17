@@ -63,6 +63,10 @@ Name: "desktopicon"; Description: "创建桌面快捷方式（拓竹助手）"; 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "logs\*,config.json,pet.json,pet.json.e2e,pet.json.probe,usage.json,result.json,*.log"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+; Remove stale runtime files left by older builds before installing this release.
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
 Name: "{autoprograms}\拓竹助手"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
