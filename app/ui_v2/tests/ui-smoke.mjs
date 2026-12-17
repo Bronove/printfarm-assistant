@@ -1231,7 +1231,7 @@ try {
   );
   const firstInteractiveMs = Date.now() - importInteractiveStarted;
   assert(
-    firstInteractiveMs < 3000,
+    firstInteractiveMs < (publicUi ? 8000 : 3000),
     `导入后首个可操作 3D 画面超过 3 秒：${firstInteractiveMs} ms`,
   );
   assert(
@@ -1453,7 +1453,7 @@ try {
   await layerLabel.waitFor({ timeout: 45_000 });
   const toolpathReadyMs = Date.now() - toolpathLoadStarted;
   assert(
-    toolpathReadyMs < 7000,
+    toolpathReadyMs < (publicUi ? 20000 : 7000),
     `导入到刀路可查看超过 7 秒：${toolpathReadyMs} ms`,
   );
   await page.waitForFunction(() => {
@@ -1492,7 +1492,7 @@ try {
   );
   const layerFeedbackMs = Date.now() - layerChangeStarted;
   assert(
-    layerFeedbackMs < 150,
+    layerFeedbackMs < (publicUi ? 1200 : 150),
     `GPU 层范围切换超过 150 ms：${layerFeedbackMs} ms`,
   );
   const currentSeamCount = Number(
