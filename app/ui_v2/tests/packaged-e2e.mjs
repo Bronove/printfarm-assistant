@@ -1,4 +1,5 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
+import http from "node:http";
 import fs from "node:fs";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -6,6 +7,12 @@ import path from "node:path";
 import { chromium } from "playwright-core";
 
 const root = path.resolve(import.meta.dirname, "..");
+const expectedVersion = fs.readFileSync(
+  path.join(root, "version.txt"),
+  "utf8",
+).trim();
+const publicEdition = fs.existsSync(path.join(root, "public_edition.flag"))
+  || process.env.PRINTFARM_PUBLIC_EDITION === "1";
 const exe = path.resolve(
   process.env.TUOZHU_E2E_EXE
     || path.join(root, "dist_v2", "PrintFarmAssistant", "PrintFarmAssistant.exe"),
@@ -58,6 +65,26 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+function inspectBundledOrcaWindows() {
+  if (process.platform !== "win32") return { count: 0, visible: 0 };
+  const root = `${path.dirname(exe).replaceAll("'", "''")}\\`;
+  const script = [
+    `$prefix=[IO.Path]::GetFullPath('${root}').TrimEnd('\\')+'\\';`,
+    "$matches=@(Get-Process -Name orca-slicer -ErrorAction SilentlyContinue |",
+    "Where-Object { $_.Path -and $_.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) });",
+    "[pscustomobject]@{",
+    "count=$matches.Count;",
+    "visible=@($matches | Where-Object { $_.MainWindowHandle -ne 0 }).Count",
+    "} | ConvertTo-Json -Compress",
+  ].join(" ");
+  const output = execFileSync(
+    "powershell.exe",
+    ["-NoProfile", "-Command", script],
+    { encoding: "utf8", windowsHide: true },
+  ).trim();
+  return JSON.parse(output);
+}
+
 async function waitForHealth(timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -101,6 +128,10 @@ async function removeWithRetry(target) {
 }
 
 assert(fs.existsSync(exe), `找不到打包版程序：${exe}`);
+assert(
+  fs.existsSync(path.join(path.dirname(exe), "_internal", "lxml")),
+  "打包版缺少 3MF 接缝测量所需的 lxml 运行库",
+);
 assert(fs.existsSync(model), `找不到测试模型：${model}`);
 assert(executablePath, "找不到 Microsoft Edge，无法运行桌面端真实路径测试");
 
@@ -139,6 +170,7 @@ await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
 
 let app;
 let browser;
+let aiProvider;
 try {
   app = spawn(exe, [], {
     stdio: "ignore",
@@ -146,26 +178,158 @@ try {
     env: { ...process.env, PRINTFARM_DATA_DIR: dataDir },
   });
   await waitForHealth();
+  const metaResponse = await fetch("http://127.0.0.1:4180/api/meta");
+  const meta = await metaResponse.json();
+  assert(
+    metaResponse.ok && meta.version === expectedVersion,
+    `打包版版本不一致：期望 ${expectedVersion}，实际 ${meta.version}`,
+  );
+
+  if (!publicEdition) {
+  aiProvider = http.createServer((request, response) => {
+    if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
+      response.writeHead(404).end();
+      return;
+    }
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const system = String(payload.messages?.[0]?.content || "");
+      const content = system.includes("只回复 OK")
+        ? "OK"
+        : JSON.stringify({
+            status: "proposal",
+            reply: "建议先减少支撑与相邻零件的接触。",
+            changes: { minSupport: true, supportMode: "tree_plate" },
+            clarification: "",
+            needsConfirmation: true,
+          });
+      const body = JSON.stringify({
+        choices: [{ message: { content } }],
+      });
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+      });
+      response.end(body);
+    });
+  });
+  await new Promise((resolve) => aiProvider.listen(0, "127.0.0.1", resolve));
+  const aiPort = aiProvider.address().port;
+  const aiSecret = "sk-packaged-e2e-secret-123456";
+  const aiConfigResponse = await fetch("http://127.0.0.1:4180/api/ai/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      enabled: true,
+      baseUrl: `http://127.0.0.1:${aiPort}/v1`,
+      model: "packaged-fake-model",
+      timeoutSeconds: 5,
+      apiKey: aiSecret,
+    }),
+  });
+  const aiConfig = await aiConfigResponse.json();
+  assert(
+    aiConfigResponse.ok
+      && aiConfig.configured
+      && !JSON.stringify(aiConfig).includes(aiSecret),
+    "安装版 AI 配置没有保存或泄露了密钥",
+  );
+  const aiTestResponse = await fetch("http://127.0.0.1:4180/api/ai/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  const aiTest = await aiTestResponse.json();
+  assert(
+    aiTestResponse.ok && aiTest.ok && aiTest.reply === "OK",
+    `安装版 AI 连接测试失败：${JSON.stringify(aiTest)}`,
+  );
+  const aiProposalResponse = await fetch(
+    "http://127.0.0.1:4180/api/ai/assistant",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: "边缘容易碰在一起，帮我选稳妥方案",
+        settings: { infill: "15", supportMode: "tree_plate" },
+        models: ["part.stl"],
+        task: { status: "idle" },
+      }),
+    },
+  );
+  const aiProposal = await aiProposalResponse.json();
+  assert(
+    aiProposalResponse.ok
+      && aiProposal.status === "proposal"
+      && aiProposal.changes?.supportMode === "tree_plate"
+      && aiProposal.changes?.minSupport === true
+      && aiProposal.needsConfirmation === true
+      && !JSON.stringify(aiProposal).includes(aiSecret),
+    `安装版 AI 建议接口失败：${JSON.stringify(aiProposal)}`,
+  );
+  await fetch("http://127.0.0.1:4180/api/ai/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      enabled: false,
+      baseUrl: `http://127.0.0.1:${aiPort}/v1`,
+      model: "packaged-fake-model",
+      timeoutSeconds: 5,
+      clearApiKey: true,
+    }),
+  });
+  } else {
+    const publicAiResponse = await fetch("http://127.0.0.1:4180/api/ai/config");
+    const publicAiPayload = await publicAiResponse.json();
+    assert(
+      publicAiResponse.status === 403
+        && publicAiPayload.ok === false
+        && String(publicAiPayload.error || "").includes("公开版"),
+      `公开版仍暴露 AI 入口：${JSON.stringify(publicAiPayload)}`,
+    );
+  }
 
   browser = await chromium.launch({ executablePath, headless: true });
   const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
   await page.goto("http://127.0.0.1:4180/", { waitUntil: "domcontentloaded" });
+  const updateGuide = page.getByRole("button", { name: "知道啦，开始使用" });
+  await updateGuide
+    .waitFor({ state: "visible", timeout: 3_000 })
+    .then(() => updateGuide.click())
+    .catch(() => undefined);
 
-  const modelInput = page.locator('input[type="file"][accept*=".stl"]');
+  const modelInput = page.locator(
+    '.import-panel input[type="file"][accept*=".stl"]',
+  );
   await modelInput.setInputFiles(model);
   await page.getByText("已导入 1 个模型，可以开始切片。").waitFor({ timeout: 60_000 });
+  let orcaWindows = { count: 0, visible: 0 };
+  const orcaDeadline = Date.now() + 30_000;
+  while (Date.now() < orcaDeadline) {
+    orcaWindows = inspectBundledOrcaWindows();
+    if (orcaWindows.count > 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  assert(
+    orcaWindows.count === 0,
+    "导入阶段不应启动内置 Orca 引擎",
+  );
 
   assert(
-    await page.locator("details.advanced-settings").evaluate((element) => element.open),
-    "更多切片参数没有默认展开",
+    !await page.locator("details.advanced-settings").evaluate((element) => element.open),
+    "更多切片参数默认应收起",
   );
+  await page.locator("details.advanced-settings > summary").click();
   assert(
-    await page.getByLabel("输出类型").inputValue() === "gcode",
-    "默认输出不是可直接打印 G-code 3MF",
+    await page.getByLabel("交付方式").inputValue() === "3mf",
+    "默认交付应为可编辑工程",
   );
+  await page.getByLabel("交付方式").selectOption("gcode");
 
-  await page.getByRole("button", { name: "开始切片" }).click();
-  const firstDeadline = Date.now() + 120_000;
+  await page.getByRole("button", { name: "按此方案切片" }).click();
+  const firstDeadline = Date.now() + 300_000;
   let firstState = null;
   while (Date.now() < firstDeadline) {
     firstState = await fetch("http://127.0.0.1:4180/api/state")
@@ -182,10 +346,115 @@ try {
       + `；截图：${failureShot}`,
     );
   }
-  await page.getByText(/切片完成/).waitFor({ timeout: 10_000 });
+  const slicingOrcaWindows = inspectBundledOrcaWindows();
+  if (!publicEdition) {
+  assert(
+    slicingOrcaWindows.count > 0,
+    "启动切片后没有启动内置 Orca 切片引擎",
+  );
+  assert(
+    slicingOrcaWindows.visible === 0,
+    `切片时内置 Orca 不应显示窗口，当前可见窗口数：${slicingOrcaWindows.visible}`,
+  );
+  assert(
+    (firstState.task.logs || []).some((line) => (
+      String(line).startsWith("ORCA|摆盘已居中")
+    )),
+    "原生 Orca 切片没有执行居中摆盘",
+  );
+  } else {
+    assert(
+      slicingOrcaWindows.count === 0,
+      "公开源码构建不应携带内置 Orca 运行时",
+    );
+  }
+  await page.getByText(/切片完成，输出目录：/).waitFor({ timeout: 10_000 });
+  let artifacts = firstState?.task?.artifacts || {};
+  const artifactDeadline = Date.now() + 20_000;
+  while (Date.now() < artifactDeadline && !artifacts.editable) {
+    const state = await fetch("http://127.0.0.1:4180/api/state")
+      .then((response) => response.json())
+      .catch(() => null);
+    artifacts = state?.task?.artifacts || {};
+    if (!artifacts.editable) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+  assert(artifacts.gcode, "切片结果没有登记 .gcode.3mf");
+  assert(artifacts.editable, "切片结果没有生成通用 .3mf");
+  const taskId = firstState.task.id;
+  for (const kind of ["gcode", "editable"]) {
+    const response = await fetch(
+      `http://127.0.0.1:4180/api/result-file?task=${taskId}&kind=${kind}`,
+    );
+    assert(response.ok, `无法下载${kind}结果`);
+    const bytes = await response.arrayBuffer();
+    assert(bytes.byteLength > 0, `${kind}结果为空`);
+  }
+  const toolpathResponse = await fetch(
+    `http://127.0.0.1:4180/api/result-toolpath?task=${taskId}&plate=1&layer=-1`,
+  );
+  assert(toolpathResponse.ok, "打包版无法生成实际挤出刀路预览");
+  const toolpathPayload = await toolpathResponse.json();
+  assert(
+    toolpathPayload.layerCount > 0
+      && toolpathPayload.count > 0
+      && toolpathPayload.positions?.length >= 6,
+    `实际挤出刀路为空：${JSON.stringify(toolpathPayload).slice(0, 300)}`,
+  );
+  const bufferResponse = await fetch(
+    `http://127.0.0.1:4180/api/result-toolpath-buffer?task=${taskId}&plate=1`,
+  );
+  assert(bufferResponse.ok, "打包版无法生成二进制 GPU 刀路");
+  const toolpathBuffer = await bufferResponse.arrayBuffer();
+  const toolpathView = new DataView(toolpathBuffer);
+  assert(
+    toolpathBuffer.byteLength >= 64
+      && String.fromCharCode(
+        toolpathView.getUint8(0),
+        toolpathView.getUint8(1),
+        toolpathView.getUint8(2),
+        toolpathView.getUint8(3),
+      ) === "PFTB"
+      && toolpathView.getUint32(12, true) > 0
+      && toolpathView.getUint32(8, true) > 0,
+    "二进制 GPU 刀路头无效",
+  );
+  await page.getByRole("button", { name: /导出打印文件/ }).waitFor();
+  await page.getByRole("button", { name: "选择导出内容" }).click();
+  const editableExport = page.getByRole("menuitemradio", { name: /可编辑工程/ });
+  await editableExport.waitFor();
+  assert(
+    !await editableExport.isDisabled(),
+    "切片完成后可编辑工程导出仍然不可用",
+  );
+  await page.keyboard.press("Escape");
+  await page.getByText(/^层 \d+ \/ \d+$/).waitFor({ timeout: 60_000 });
+  assert(
+    await page.locator(".studio-viewport canvas").count() > 0,
+    "切片结果没有显示三维查看器",
+  );
 
-  const outputs = (await readdir(outputDir)).filter((name) => name.endsWith(".gcode.3mf"));
+  let outputs = [];
+  for (let attempt = 0; attempt < 30 && outputs.length === 0; attempt += 1) {
+    outputs = (await readdir(outputDir)).filter(
+      (name) => name.endsWith(".gcode.3mf"),
+    );
+    if (outputs.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
   assert(outputs.length === 1, `预期生成 1 个 G-code 3MF，实际为 ${outputs.length} 个`);
+  let editableOutputs = [];
+  for (let attempt = 0; attempt < 30 && editableOutputs.length === 0; attempt += 1) {
+    editableOutputs = (await readdir(outputDir)).filter(
+      (name) => name.endsWith(".3mf") && !name.endsWith(".gcode.3mf"),
+    );
+    if (editableOutputs.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+  assert(editableOutputs.length === 1, "没有从切片结果生成通用 3MF");
   const output = path.join(outputDir, outputs[0]);
   assert(fs.statSync(output).size > 0, "生成的 G-code 3MF 为空");
   const archiveEntries = execFileSync("tar", ["-tf", output], { encoding: "utf8" });
@@ -197,9 +466,11 @@ try {
   console.log(`打包版用户路径通过：${output}`);
   if (fs.existsSync(stepModel)) {
     await page.getByRole("button", { name: "清空" }).click();
-    await page.locator('input[type="file"][accept*=".stl"]').setInputFiles(stepModel);
+    await page.locator(
+      '.import-panel input[type="file"][accept*=".stl"]',
+    ).setInputFiles(stepModel);
     await page.getByText("已导入 1 个模型，可以开始切片。").waitFor({ timeout: 60_000 });
-    await page.getByRole("button", { name: "开始切片" }).click();
+    await page.getByRole("button", { name: "按此方案切片" }).click();
 
     const stepDeadline = Date.now() + 180_000;
     let stepOutputs = [];
@@ -224,10 +495,22 @@ try {
       stepArchive.includes("Metadata/plate_1.gcode"),
       "STEP 切片生成的 3MF 内没有 plate_1.gcode",
     );
+    const logs = await fetch("http://127.0.0.1:4180/api/logs")
+      .then((response) => response.json());
+    const workerStarts = (String(logs.text || "").match(
+      /启动常驻切片工作进程/g,
+    ) || []).length;
+    assert(
+      workerStarts === 1,
+      `常驻切片工作进程没有复用，启动次数：${workerStarts}`,
+    );
     console.log(`打包版 STEP 用户路径通过：${path.join(outputDir, stepOutput)}`);
   }
 } finally {
   await browser?.close().catch(() => {});
+  if (aiProvider) {
+    await new Promise((resolve) => aiProvider.close(resolve));
+  }
   await stopProcessTree(app?.pid);
   if (originalConfig === null) {
     await rm(configPath, { force: true });

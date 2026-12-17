@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  getAiConfig,
   getLocalLogs,
   getMetadata,
   openLogDirectory,
+  saveAiConfig,
+  testAiConnection,
   updateRule,
   type BridgeMeta,
 } from "../bridge";
+import type { AiAssistantConfig } from "../types";
 import { CloseIcon } from "./ui/icons";
+import Switch from "./ui/Switch";
+
+const PUBLIC_EDITION = import.meta.env.VITE_EDITION === "public";
 
 const PARAMETER_NAMES: Record<string, string> = {
   layer_height: "层高",
@@ -33,9 +40,13 @@ function displayValue(value: unknown) {
 export default function SettingsDialog({
   open,
   onClose,
+  onOpenGuide,
+  onAiConfigChange,
 }: {
   open: boolean;
   onClose: () => void;
+  onOpenGuide: () => void;
+  onAiConfigChange: (config: AiAssistantConfig) => void;
 }) {
   const [meta, setMeta] = useState<BridgeMeta | null>(null);
   const [metaLoading, setMetaLoading] = useState(true);
@@ -43,6 +54,18 @@ export default function SettingsDialog({
   const [logText, setLogText] = useState("");
   const [logPath, setLogPath] = useState("");
   const [logLoading, setLogLoading] = useState(false);
+  const [aiConfig, setAiConfig] = useState<AiAssistantConfig | null>(null);
+  const [aiDraft, setAiDraft] = useState({
+    enabled: false,
+    baseUrl: "https://api.openai.com/v1",
+    model: "",
+    timeoutSeconds: 20,
+  });
+  const [aiKey, setAiKey] = useState("");
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiNotice, setAiNotice] = useState("");
+  const [aiError, setAiError] = useState("");
   const dialogRef = useRef<HTMLElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
@@ -71,12 +94,34 @@ export default function SettingsDialog({
       .finally(() => setLogLoading(false));
   };
 
+  const loadAiSettings = () => {
+    if (PUBLIC_EDITION) return;
+    setAiError("");
+    void getAiConfig()
+      .then((config) => {
+        setAiConfig(config);
+        setAiDraft({
+          enabled: config.enabled,
+          baseUrl: config.baseUrl,
+          model: config.model,
+          timeoutSeconds: config.timeoutSeconds,
+        });
+        onAiConfigChange(config);
+      })
+      .catch((reason) => setAiError(
+        reason instanceof Error ? reason.message : String(reason),
+      ));
+  };
+
   useEffect(() => {
     if (!open) return;
     returnFocusRef.current = document.activeElement as HTMLElement | null;
     setError("");
+    setAiNotice("");
+    setAiKey("");
     loadMeta();
     loadLogs();
+    if (!PUBLIC_EDITION) loadAiSettings();
     window.requestAnimationFrame(() => dialogRef.current?.focus());
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -86,7 +131,7 @@ export default function SettingsDialog({
       window.removeEventListener("keydown", onKeyDown);
       returnFocusRef.current?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -99,6 +144,73 @@ export default function SettingsDialog({
       setMeta(await updateRule(action, norm, enabled));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+
+  const persistAiSettings = async (notice: string) => {
+    setAiError("");
+    setAiNotice("");
+    const config = await saveAiConfig({
+      ...aiDraft,
+      apiKey: aiKey || undefined,
+    });
+    setAiConfig(config);
+    setAiDraft({
+      enabled: config.enabled,
+      baseUrl: config.baseUrl,
+      model: config.model,
+      timeoutSeconds: config.timeoutSeconds,
+    });
+    setAiKey("");
+    onAiConfigChange(config);
+    setAiNotice(notice);
+    return config;
+  };
+
+  const saveAi = async () => {
+    setAiSaving(true);
+    try {
+      await persistAiSettings("AI 设置已保存在本机。");
+    } catch (reason) {
+      setAiError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const testAi = async () => {
+    setAiTesting(true);
+    setAiError("");
+    setAiNotice("");
+    try {
+      await persistAiSettings("");
+      const result = await testAiConnection();
+      setAiNotice(
+        `连接成功，用时 ${Math.max(1, Math.round(result.elapsedMs / 1000))} 秒。`,
+      );
+    } catch (reason) {
+      setAiError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setAiTesting(false);
+    }
+  };
+
+  const clearAiKey = async () => {
+    setAiSaving(true);
+    setAiError("");
+    try {
+      const config = await saveAiConfig({
+        ...aiDraft,
+        clearApiKey: true,
+      });
+      setAiConfig(config);
+      setAiKey("");
+      onAiConfigChange(config);
+      setAiNotice("已移除保存在本机的 API 密钥。");
+    } catch (reason) {
+      setAiError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setAiSaving(false);
     }
   };
 
@@ -126,6 +238,137 @@ export default function SettingsDialog({
         {error ? <p className="settings-dialog__error">{error}</p> : null}
         {metaLoading && !meta ? <p className="settings-dialog__loading">正在读取本地设置…</p> : null}
         <div className="settings-dialog__body">
+          <section>
+            <h3>使用指引</h3>
+            <p>重新查看导入、快速俯视、参数调整和结果生成的四步说明。</p>
+            <button
+              type="button"
+              className="text-button"
+              onClick={onOpenGuide}
+            >
+              打开使用指引
+            </button>
+          </section>
+
+          {!PUBLIC_EDITION ? (
+          <section>
+            <h3>AI 助手（可选）</h3>
+            <p>
+              只在本地规则没有把握时补充建议。AI 不直接生成 G-code，
+              不启动切片，也不能执行命令或访问任意文件。
+            </p>
+            <div className="ai-config">
+              <Switch
+                checked={aiDraft.enabled}
+                onChange={(enabled) => setAiDraft((current) => ({
+                  ...current,
+                  enabled,
+                }))}
+                label="启用 AI 助手"
+                description="识别不清的自然语言会发送给你配置的大模型服务。"
+              />
+              <div className="ai-config__grid">
+                <label>
+                  <span>OpenAI 兼容接口地址</span>
+                  <input
+                    type="url"
+                    value={aiDraft.baseUrl}
+                    placeholder="https://api.openai.com/v1"
+                    spellCheck={false}
+                    onChange={(event) => setAiDraft((current) => ({
+                      ...current,
+                      baseUrl: event.target.value,
+                    }))}
+                  />
+                </label>
+                <label>
+                  <span>模型名称</span>
+                  <input
+                    type="text"
+                    value={aiDraft.model}
+                    placeholder="填写服务商提供的模型 ID"
+                    spellCheck={false}
+                    onChange={(event) => setAiDraft((current) => ({
+                      ...current,
+                      model: event.target.value,
+                    }))}
+                  />
+                </label>
+                <label>
+                  <span>API 密钥</span>
+                  <input
+                    type="password"
+                    value={aiKey}
+                    autoComplete="off"
+                    placeholder={aiConfig?.configured
+                      ? `已保存 ${aiConfig.apiKeyHint}`
+                      : "本机兼容服务可留空"}
+                    onChange={(event) => setAiKey(event.target.value)}
+                  />
+                  <small>
+                    {aiConfig?.configured
+                      ? "留空会保留现有密钥；密钥不会回传到界面。"
+                      : "密钥只交给本机后端，并使用 Windows DPAPI 加密。"}
+                  </small>
+                </label>
+                <label>
+                  <span>超时时间（秒）</span>
+                  <input
+                    type="number"
+                    min={3}
+                    max={60}
+                    step={1}
+                    value={aiDraft.timeoutSeconds}
+                    onChange={(event) => setAiDraft((current) => ({
+                      ...current,
+                      timeoutSeconds: Number(event.target.value || 20),
+                    }))}
+                  />
+                </label>
+              </div>
+              <p className="ai-config__privacy">
+                每次请求只发送这段文字、当前参数摘要和模型文件名；
+                不发送模型、图片、G-code 或完整文件路径。远程服务必须使用 HTTPS。
+              </p>
+              <div className="ai-config__actions">
+                <button
+                  className="text-button"
+                  type="button"
+                  disabled={aiSaving || aiTesting}
+                  onClick={() => void saveAi()}
+                >
+                  {aiSaving ? "正在保存…" : "保存设置"}
+                </button>
+                <button
+                  className="text-button"
+                  type="button"
+                  disabled={aiSaving || aiTesting}
+                  onClick={() => void testAi()}
+                >
+                  {aiTesting ? "正在测试连接…" : "保存并测试连接"}
+                </button>
+                {aiConfig?.configured ? (
+                  <button
+                    className="text-button text-button--danger"
+                    type="button"
+                    disabled={aiSaving || aiTesting}
+                    onClick={() => void clearAiKey()}
+                  >
+                    移除密钥
+                  </button>
+                ) : null}
+              </div>
+              {aiError ? (
+                <p className="ai-config__message ai-config__message--error" role="alert">
+                  {aiError}
+                </p>
+              ) : aiNotice ? (
+                <p className="ai-config__message" role="status">{aiNotice}</p>
+              ) : null}
+            </div>
+          </section>
+          ) : null}
+
           {meta ? (
             <section>
               <h3>打印习惯</h3>

@@ -19,8 +19,11 @@ export default function QueueCard({
   combinedMode = false,
   busy = false,
   onQuantityChange,
+  onFillPlate,
+  plateCapacityBySource,
   onParameterSourceChange,
   onReorder,
+  showMergeIssues = false,
 }: {
   jobs: ModelJob[];
   logs: string[];
@@ -31,8 +34,11 @@ export default function QueueCard({
   combinedMode?: boolean;
   busy?: boolean;
   onQuantityChange?: (jobId: string, quantity: string) => void;
+  onFillPlate?: (jobId: string) => void;
+  plateCapacityBySource?: Record<string, number>;
   onParameterSourceChange?: (jobId: string, source: "file" | "current") => void;
   onReorder?: (fromId: string, toId: string) => void;
+  showMergeIssues?: boolean;
 }) {
   const draggingId = useRef<string | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -155,6 +161,39 @@ export default function QueueCard({
                 </select>
               ) : null}
               <span className="queue-item__actions">
+                {!combinedMode ? (
+                  <span className="queue-inline-quantity">
+                    <label className="queue-quantity" title="整套文件打印数量">
+                      <span>份</span>
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        min={1}
+                        max={999}
+                        value={job.quantity || "1"}
+                        disabled={busy}
+                        aria-label={`${job.name} 打印数量`}
+                        onChange={(event) => (
+                          onQuantityChange?.(job.id, event.target.value)
+                        )}
+                      />
+                    </label>
+                    <button
+                      className="queue-fill-button"
+                      type="button"
+                      disabled={
+                        busy
+                        || !plateCapacityBySource?.[
+                          job.name.split(/[\\/]/).pop() || job.name
+                        ]
+                      }
+                      title="按当前打印板计算能完整放下的最大份数"
+                      onClick={() => onFillPlate?.(job.id)}
+                    >
+                      铺满
+                    </button>
+                  </span>
+                ) : null}
                 <span className={`job-state job-state--${job.state}`}>
                   {job.state === "grouped" ? <SparkIcon /> : null}
                   {job.state === "done" ? <CheckIcon /> : null}
@@ -189,7 +228,7 @@ export default function QueueCard({
               {job.error ? (
                 <span className="job-error" role="status">{job.error}</span>
               ) : null}
-              {job.mergeIssue ? (
+              {showMergeIssues && job.mergeIssue ? (
                 <span className="job-error" role="status">{job.mergeIssue}</span>
               ) : null}
             </article>
@@ -214,7 +253,7 @@ export default function QueueCard({
 
       {logs.length ? (
         <details className="run-log">
-          <summary>运行日志 · {logs.length} 条</summary>
+          <summary>查看技术详情 · {logs.length} 条</summary>
           <pre>{logs.join("\n")}</pre>
         </details>
       ) : null}

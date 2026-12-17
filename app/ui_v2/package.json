@@ -1,23 +1,29 @@
 {
   "name": "printfarm-assistant",
   "private": true,
-  "version": "1.6.0-beta.1",
+  "version": "1.7.0-beta.1",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build --mode public",
     "preview": "vite preview --host 127.0.0.1",
     "test:ui": "node tests/ui-smoke.mjs --public",
     "test:backend": "node tools/run-python.mjs tests/backend-smoke.py",
+    "test:quality": "node tools/run-python.mjs tests/quality-acceptance.py",
     "test:core": "node tools/run-python.mjs tests/protected-core-smoke.py",
     "test:e2e:packaged": "node tests/packaged-e2e.mjs",
     "test:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File tests/installer-e2e.ps1",
     "test:installer:inno": "powershell -NoProfile -ExecutionPolicy Bypass -File tests/inno-installer-e2e.ps1",
-    "test:all": "npm run test:core && npm run test:backend && npm run test:ui && npm run test:e2e:packaged && npm run test:installer:inno"
+    "test:all": "npm run test:core && npm run test:backend && npm run test:quality && npm run test:ui && npm run test:e2e:packaged && npm run test:installer:inno"
   },
   "dependencies": {
+    "@chestnutlabs/gcode-renderer-three": "^0.24.0",
+    "@chestnutlabs/toolpath-core": "^0.24.0",
+    "@react-three/drei": "^10.7.9",
+    "@react-three/fiber": "^9.8.2",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "three": "^0.178.0"
   },
   "devDependencies": {
     "@types/react": "^19.2.0",

@@ -160,6 +160,21 @@ export function parseParameterCommand(text: string): ParsedParameters {
     summaries.push("顶面熨烫");
   }
 
+  const smoothMatch = normalized.match(
+    /(?:平滑(?:系数)?|smooth\s*coefficient)\s*(?:调到|调成|改成|改为|设为|设成|设置成|用|是|为|=|:)?\s*(\d{1,3})/i,
+  );
+  if (/(?:不要|不用|关闭|关掉|取消)\s*(?:增强)?\s*平滑(?:系数)?/.test(normalized)) {
+    patch.smoothCoefficient = "";
+    summaries.push("关闭增强平滑");
+  } else if (smoothMatch) {
+    const value = Math.min(100, Math.max(0, Number(smoothMatch[1])));
+    patch.smoothCoefficient = String(value);
+    summaries.push(`平滑系数 ${value}`);
+  } else if (/(?:增强平滑|平滑过渡|更强的平滑|更平滑|一键平滑)/.test(normalized)) {
+    patch.smoothCoefficient = "40";
+    summaries.push("增强平滑（系数 40）");
+  }
+
   const printerMatch = normalized.match(/\b(h2s|p1s|x1c|a1m|h2dp|p1p|p2s|x2d|x1e)\b/i);
   if (printerMatch) {
     const names: Record<string, string> = {

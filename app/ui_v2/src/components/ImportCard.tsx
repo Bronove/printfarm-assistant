@@ -11,10 +11,10 @@ const COPY: Record<WorkspaceMode, {
   action: string;
 }> = {
   workbench: {
-    title: "选择简单文件",
-    description: "适合单个模型或已经整理好的 3MF；保留原朝向，直接进入切片。",
-    strong: "拖入一个或多个模型",
-    hint: "工作台不会主动拆件重排，适合简单、已经确认过摆放的文件。",
+    title: "导入模型",
+    description: "STL、3MF、STEP",
+    strong: "拖入模型",
+    hint: "STL · 3MF · STEP",
     action: "选择文件",
   },
   batch: {
@@ -42,12 +42,16 @@ const COPY: Record<WorkspaceMode, {
 
 export default function ImportCard({
   mode,
+  compact = false,
   busy = false,
   onFiles,
+  onLoadDemo,
 }: {
   mode: WorkspaceMode;
+  compact?: boolean;
   busy?: boolean;
   onFiles: (files: File[]) => void;
+  onLoadDemo?: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -59,18 +63,78 @@ export default function ImportCard({
     onFiles(Array.from(files));
   };
 
+  if (compact) {
+    return (
+      <section
+        className={`panel import-panel import-panel--compact${dragging ? " is-dragging" : ""}`}
+        aria-label="添加模型"
+        aria-busy={busy || undefined}
+        onDragEnter={(event) => {
+          event.preventDefault();
+          if (!busy) setDragging(true);
+        }}
+        onDragOver={(event) => event.preventDefault()}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            setDragging(false);
+          }
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragging(false);
+          if (!busy) acceptFiles(event.dataTransfer.files);
+        }}
+      >
+        <span className="import-panel--compact__icon" aria-hidden="true">
+          <UploadIcon />
+        </span>
+        <span className="import-panel--compact__copy">
+          <strong>添加模型</strong>
+          <span>STL · 3MF · STEP</span>
+        </span>
+        <Button
+          variant="secondary"
+          disabled={busy}
+          onClick={() => inputRef.current?.click()}
+        >
+          选择文件
+        </Button>
+        <input
+          ref={inputRef}
+          className="visually-hidden"
+          type="file"
+          tabIndex={-1}
+          aria-hidden="true"
+          disabled={busy}
+          multiple
+          accept=".stl,.3mf,.step,.stp"
+          onChange={(event) => {
+            acceptFiles(event.target.files);
+            event.currentTarget.value = "";
+          }}
+        />
+      </section>
+    );
+  }
+
   return (
     <section
-      className="panel import-panel"
+      className={`panel import-panel${compact ? " import-panel--compact" : ""}`}
       aria-labelledby="import-title"
       aria-busy={busy || undefined}
     >
       <div className="panel-heading">
         <div>
-          <h2 id="import-title">{copy.title}</h2>
-          <p>{copy.description}</p>
+          <h2 id="import-title">
+            {compact ? "继续添加模型" : copy.title}
+          </h2>
+          <p>
+            {compact
+              ? "支持 STL、3MF、STEP；新文件会追加到当前任务。"
+              : copy.description}
+          </p>
         </div>
-        <span className="panel-kicker">第 1 步</span>
+        <span className="panel-kicker">{compact ? "已导入" : "第 1 步"}</span>
       </div>
 
       <div
@@ -97,11 +161,12 @@ export default function ImportCard({
           <UploadIcon />
         </span>
         <div className="drop-well__copy">
-          <strong>{copy.strong}</strong>
-          <span>{copy.hint}</span>
+          <strong>{compact ? "拖入更多模型" : copy.strong}</strong>
+          <span>{compact ? "也可以继续选择文件" : copy.hint}</span>
         </div>
         <div className="drop-well__actions">
           <Button
+            variant={compact ? "secondary" : "primary"}
             leadingIcon={<UploadIcon />}
             disabled={busy}
             onClick={() => inputRef.current?.click()}
@@ -122,6 +187,8 @@ export default function ImportCard({
           ref={inputRef}
           className="visually-hidden"
           type="file"
+          tabIndex={-1}
+          aria-hidden="true"
           disabled={busy}
           multiple
           accept=".stl,.3mf,.step,.stp"
@@ -135,6 +202,8 @@ export default function ImportCard({
             ref={folderInputRef}
             className="visually-hidden"
             type="file"
+            tabIndex={-1}
+            aria-hidden="true"
             disabled={busy}
             multiple
             {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
@@ -146,6 +215,15 @@ export default function ImportCard({
           />
         ) : null}
       </div>
+      {!compact && onLoadDemo ? (
+        <button
+          className="import-panel__demo text-button"
+          type="button"
+          onClick={onLoadDemo}
+        >
+          没有文件？载入演示模型
+        </button>
+      ) : null}
     </section>
   );
 }

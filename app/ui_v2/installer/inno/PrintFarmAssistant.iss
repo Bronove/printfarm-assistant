@@ -174,16 +174,6 @@ begin
     RegKeyExists(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\{F1E7E1B8-4B2F-4E7C-BADF-9C62C91C986E}');
 end;
 
-function BambuStudioInstalled(): Boolean;
-var
-  Value: String;
-begin
-  Result :=
-    RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\bambu-studio.exe', '', Value) or
-    RegQueryStringValue(HKLM32, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\bambu-studio.exe', '', Value) or
-    RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\App Paths\bambu-studio.exe', '', Value);
-end;
-
 procedure CurPageChanged(CurPageID: Integer);
 var
   Note: String;
@@ -194,8 +184,6 @@ begin
       Note := '';
       if not WebView2Installed() then
         Note := Note + '未检测到 Microsoft Edge WebView2 Runtime，首次启动前请安装。' + #13#10;
-      if not BambuStudioInstalled() then
-        Note := Note + '未检测到 Bambu Studio，首次切片前请自行安装。' + #13#10;
       if Note <> '' then
         WizardForm.FinishedLabel.Caption :=
           WizardForm.FinishedLabel.Caption + #13#10 + Note;

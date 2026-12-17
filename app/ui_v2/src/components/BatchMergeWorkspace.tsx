@@ -268,6 +268,8 @@ export default function BatchMergeWorkspace({
               ref={fileInputRef}
               className="visually-hidden"
               type="file"
+              tabIndex={-1}
+              aria-hidden="true"
               disabled={!canChooseFiles}
               multiple
               accept=".stl,.3mf,.step,.stp"
@@ -280,6 +282,8 @@ export default function BatchMergeWorkspace({
               ref={folderInputRef}
               className="visually-hidden"
               type="file"
+              tabIndex={-1}
+              aria-hidden="true"
               disabled={!canChooseFiles}
               multiple
               accept=".stl,.3mf,.step,.stp"
@@ -475,7 +479,7 @@ export default function BatchMergeWorkspace({
                   ? "正在导入…"
                   : blockingJob
                     ? "请先处理文件"
-                    : "生成可编辑 3MF"}
+                    : "开始切片"}
             </Button>
           </footer>
         </section>
@@ -520,7 +524,7 @@ export default function BatchMergeWorkspace({
 
           <div className="batch-rule-readonly">
             <span>输出格式</span>
-            <strong>可编辑多盘 .3mf</strong>
+            <strong>切片后：.gcode.3mf / 通用.3mf</strong>
           </div>
 
           <div className="batch-delivery">

@@ -53,6 +53,7 @@ export type SupportMode =
   | "normal_all";
 export type InfillPattern = "grid" | "lines" | "gyroid" | "honeycomb" | "cubic";
 export type MulticolorStrategy = "zero_flush" | "fewer_plates" | "time_budget";
+export type LayoutMode = "original" | "fill" | "compact" | "support";
 
 export interface SliceSettings {
   printer: string;
@@ -73,11 +74,38 @@ export interface SliceSettings {
   targetHours: string;
   hideSeam: boolean;
   topIroning: boolean;
+  smoothCoefficient: string;
+  layoutMode?: LayoutMode;
   batchOutputMode?: "separate" | "combined";
   supportOverlap?: boolean;
   batchItems?: BatchMergeItem[];
   parameterPolicy?: ImportParameterPolicy;
 }
+
+export interface AiAssistantConfig {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+  timeoutSeconds: number;
+  configured: boolean;
+  apiKeyHint: string;
+}
+
+export interface AiAssistantResult {
+  status: "proposal" | "answer" | "clarification" | "no_change" | "disabled";
+  reply: string;
+  changes: Partial<SliceSettings>;
+  clarification: string;
+  needsConfirmation: boolean;
+  changeSummaries: string[];
+  elapsedMs?: number;
+}
+
+export type AiCommandUiState =
+  | { phase: "idle" }
+  | { phase: "thinking" }
+  | { phase: "result"; result: AiAssistantResult; applied: boolean }
+  | { phase: "error"; message: string };
 
 export interface BatchMergeItem {
   path: string;

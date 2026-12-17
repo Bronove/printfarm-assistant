@@ -19,6 +19,7 @@
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import os
@@ -68,6 +69,7 @@ DEFAULT_PROCESS_OVERRIDES = (
 MODEL_EXTS = ('.stl', '.3mf', '.stp', '.step')
 FIGURINE_BODY_MIN_RATIO = 0.60
 FIGURINE_MAX_BODIES = 2
+_RESULT_CACHE_VERSION = 'v1'
 
 
 def enforce_figurine_mode(args):
@@ -113,6 +115,137 @@ class SliceError(Exception):
     def __init__(self, message, code=1):
         super().__init__(message)
         self.code = code
+
+
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _result_cache_root():
+    base = (os.environ.get('LOCALAPPDATA')
+            or os.path.expanduser('~'))
+    return os.path.join(
+        base, 'PrintFarmAssistant', 'cache',
+        'slice-results-' + _RESULT_CACHE_VERSION,
+    )
+
+
+def _result_cache_key(args, model):
+    payload = {
+        'model_sha256': _file_digest(model),
+        'args': {
+            key: value for key, value in vars(args).items()
+            if key not in {'out', 'model', 'profiles_root'}
+        },
+        'bambu': {
+            'path': args.exe,
+            'size': os.path.getsize(args.exe) if args.exe else 0,
+            'mtime': os.path.getmtime(args.exe) if args.exe else 0,
+        },
+        'build': {
+            'version': open(
+                os.path.join(os.path.dirname(__file__), '..', '..',
+                             'ui_v2', 'version.txt'),
+                encoding='utf-8', errors='ignore',
+            ).read().strip()
+            if os.path.isfile(os.path.join(
+                os.path.dirname(__file__), '..', '..',
+                'ui_v2', 'version.txt')) else '',
+            'slice_bambu': [
+                os.path.getsize(__file__),
+                os.path.getmtime(__file__),
+            ],
+        },
+        'presets': {},
+    }
+    for typ, name in (
+        ('machine', args.machine),
+        ('process', args.process),
+        ('filament', args.filament),
+    ):
+        try:
+            chain = flatten_presets.resolve_names(
+                args.profiles_root, typ, name)
+            for preset_name in chain:
+                path = os.path.join(
+                    args.profiles_root, typ, preset_name + '.json')
+                if os.path.isfile(path):
+                    payload['presets'][typ + '/' + preset_name] = (
+                        _file_digest(path)
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _copy_cached_result(key, out):
+    root = _result_cache_root()
+    cached = os.path.join(root, key + '.gcode.3mf')
+    metadata = os.path.join(root, key + '.json')
+    if not os.path.isfile(cached) or not os.path.isfile(metadata):
+        return False
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    temp = out + '.cache.tmp'
+    shutil.copy2(cached, temp)
+    os.replace(temp, out)
+    try:
+        with open(metadata, encoding='utf-8') as handle:
+            detail = json.load(handle)
+    except (OSError, ValueError):
+        detail = {}
+    print('CACHE HIT:', detail.get('source_name') or os.path.basename(out))
+    print('BATCH|status|命中相同模型和参数缓存，正在复用切片结果')
+    print('OUTPUT VERIFIED')
+    print('OUTPUT:', out)
+    return True
+
+
+def _store_cached_result(key, source, out):
+    if not os.path.isfile(out):
+        return
+    root = _result_cache_root()
+    try:
+        os.makedirs(root, exist_ok=True)
+        target = os.path.join(root, key + '.gcode.3mf')
+        temp = target + '.tmp'
+        shutil.copy2(out, temp)
+        os.replace(temp, target)
+        metadata = os.path.join(root, key + '.json')
+        temp_meta = metadata + '.tmp'
+        with open(temp_meta, 'w', encoding='utf-8') as handle:
+            json.dump({
+                'source_name': os.path.basename(source),
+                'source_size': os.path.getsize(source),
+                'output_size': os.path.getsize(out),
+                'created_at': time.time(),
+            }, handle, ensure_ascii=False)
+        os.replace(temp_meta, metadata)
+        cached = [
+            os.path.join(root, name)
+            for name in os.listdir(root)
+            if name.endswith('.gcode.3mf')
+        ]
+        for path in sorted(
+                cached, key=os.path.getmtime, reverse=True)[16:]:
+            base = path[:-len('.gcode.3mf')]
+            for target in (path, base + '.json'):
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def protected_project_info(model):
@@ -659,10 +792,12 @@ def _machine_token(name):
 
 def _process_family(machine):
     token = _machine_token(machine).upper()
-    if token in ('P1P', 'P1S', 'X1', 'X1C', 'X1E'):
+    if token in ('P1S', 'X1', 'X1 CARBON', 'X1C', 'X1E'):
         return 'X1C'
     if token == 'A1 MINI':
         return 'A1M'
+    if token == 'H2D PRO':
+        return 'H2DP'
     return token
 
 
@@ -698,9 +833,20 @@ def _pick_compatible_process(names, requested, machine):
     return max(family_rows, key=score)
 
 
+def _filament_family(machine):
+    token = _machine_token(machine).upper()
+    if token == 'A1 MINI':
+        return 'A1'
+    if token in ('X1', 'X1 CARBON', 'X1C'):
+        return 'X1C'
+    if token == 'H2D PRO':
+        return 'H2DP'
+    return token
+
+
 def _pick_compatible_filament(names, requested, machine):
     token = _machine_token(machine)
-    suffix = '@BBL ' + token
+    suffix = '@BBL ' + _filament_family(machine)
     same_machine = [
         name for name in names if suffix.lower() in name.lower()
     ]
@@ -1411,24 +1557,31 @@ def slice_one(model, args, out=None, keep_oriented_dir=None,
                 model_in = repair_input
                 actions.append('Bambu自动修复')
         if model_in.lower().endswith('.3mf'):
-            mesh_n = unpack_3mf.count_parts_for_pack(model_in)
+            mesh_n = (
+                int(getattr(args, 'known_printable_parts', 0) or 0)
+                or unpack_3mf.count_parts_for_pack(model_in)
+            )
             if mesh_n > 1:
-                reports, problems = inspect_3mf_printable_parts(model_in)
-                if not reports:
-                    raise SliceError(
-                        '多零件 3MF 无法读取网格，已停止切片。'
-                        '请在 Bambu 中确认模型能正常打开后重试。')
-                if problems:
-                    detail = '、'.join(
-                        '%s（%d 条）' % (
-                            row['name'], row['nonmanifold_edges'])
-                        for row in problems[:5])
-                    # 这段检查只用于告知用户即将触发自动修复，不能代替
-                    # Bambu 的导入修复。实测 object_22 的 2 条边由 Bambu
-                    # 原样导入可正常切片；此前提前 raise 反而误拦了正常盘。
-                    print('REPAIR: 检测到非流形边：%s；交由 Bambu 自动修复'
-                          % detail)
-                    actions.append('Bambu自动修复')
+                if getattr(args, 'skip_mesh_inspection', 0):
+                    print('input .3mf is a generated lightweight clone; '
+                          'geometry was already validated at the source')
+                else:
+                    reports, problems = inspect_3mf_printable_parts(model_in)
+                    if not reports:
+                        raise SliceError(
+                            '多零件 3MF 无法读取网格，已停止切片。'
+                            '请在 Bambu 中确认模型能正常打开后重试。')
+                    if problems:
+                        detail = '、'.join(
+                            '%s（%d 条）' % (
+                                row['name'], row['nonmanifold_edges'])
+                            for row in problems[:5])
+                        # 这段检查只用于告知用户即将触发自动修复，不能代替
+                        # Bambu 的导入修复。实测 object_22 的 2 条边由 Bambu
+                        # 原样导入可正常切片；此前提前 raise 反而误拦了正常盘。
+                        print('REPAIR: 检测到非流形边：%s；交由 Bambu 自动修复'
+                              % detail)
+                        actions.append('Bambu自动修复')
                 multi_mesh_3mf = True
                 actions.append(f'多零件3mf（{mesh_n}件）整盘切片')
                 print(f'input .3mf contains {mesh_n} parts: slicing as-is '
@@ -1582,7 +1735,9 @@ def slice_one(model, args, out=None, keep_oriented_dir=None,
         scarf_profile = None
         if (getattr(args, 'adaptive_scarf', 0)
                 and 'seam_slope_conditional=1' in overrides):
-            scarf_profile = seam_profile.inspect_model(model_to_slice)
+            scarf_profile = seam_profile.inspect_model(
+                getattr(args, 'seam_reference_model', None)
+                or model_to_slice)
             if scarf_profile.get('ok'):
                 scarf_len = scarf_profile['scarf_length_mm']
                 overrides += (
@@ -1602,9 +1757,11 @@ def slice_one(model, args, out=None, keep_oriented_dir=None,
                     % (scarf_profile['loop_p75_mm'], scarf_len))
             else:
                 print(
-                    'BATCH|log|隐藏 Z 缝：外壁测量失败，'
-                    '沿用默认 10 mm（%s）'
+                    'SEAM_PROFILE_FALLBACK|%s'
                     % scarf_profile.get('error', '未知原因'))
+                print(
+                    'BATCH|log|接缝优化已使用 10 mm 兼容值，'
+                    '可继续切片；成品接缝可能更明显')
 
         # run_slice 里认出来的"Bambu 拒了这组参数"原因，给最后的报错用
         last_why = []
@@ -3475,6 +3632,82 @@ def run_clone(model, args, count):
     ensure_project_operation_safe(model, args)
     tmp = tempfile.mkdtemp(prefix='bambu_clone_')
     try:
+        base = os.path.splitext(os.path.basename(model))[0]
+        out_dir = (os.path.dirname(os.path.abspath(args.out)) if args.out
+                   else os.path.join(os.path.expanduser('~'), 'Desktop',
+                                     '切片文件'))
+        final = args.out or os.path.join(out_dir, f'{base}_x{count}.gcode.3mf')
+
+        # For a single high-detail build item, duplicate 3MF instances instead
+        # of copying the full mesh into one giant STL. The source geometry is
+        # stored once; Bambu slices all instances in a single CLI pass.
+        if (
+            model.lower().endswith('.3mf')
+            and not args.tight
+            and not getattr(args, 'min_support', 0)
+        ):
+            try:
+                rows = unpack_3mf.inspect_build_items(
+                    model, bounds_only=True)
+                if len(rows) == 1:
+                    row = rows[0]
+                    width = row['max'][0] - row['min'][0]
+                    depth = row['max'][1] - row['min'][1]
+                    margin = 12.0
+                    pack_plate = (
+                        max(100.0, args.plate_w - 2.0 * margin),
+                        max(100.0, args.plate_h - 2.0 * margin),
+                    )
+                    packed = pack.pack_rects_blf(
+                        [(width, depth)] * count,
+                        plate=pack_plate,
+                        gap=float(args.gap),
+                        rotate=True,
+                        center=True,
+                    )
+                    if (
+                        len(packed) == 1
+                        and not packed[0].get('oversize')
+                    ):
+                        placements = [
+                            (x + margin, y + margin, rotation)
+                            for _idx, x, y, rotation
+                            in packed[0].get('items') or []
+                        ]
+                        cloned = os.path.join(tmp, 'clone_instances.3mf')
+                        unpack_3mf.clone_build_item_instances(
+                            model, cloned, placements)
+                        clone_args = copy.copy(args)
+                        clone_args.clone = 1
+                        clone_args.arrange = 0
+                        clone_args.orient = 0
+                        clone_args.part_face_orient = 0
+                        # All instances share the same mesh. Measure the
+                        # scarf length once on the original project rather
+                        # than on a 36x duplicated clone package.
+                        clone_args.seam_reference_model = model
+                        clone_args.known_printable_parts = count
+                        clone_args.skip_mesh_inspection = 1
+                        print('BATCH|log|%s：%d 份使用轻量 3MF 实例摆盘'
+                              % (os.path.basename(model), count))
+                        res = slice_one(
+                            cloned, clone_args, out=final)
+                        if not os.path.isfile(final):
+                            raise SliceError('轻量克隆切片没有生成输出')
+                        emit_param_diff(final, args)
+                        print('OUTPUT VERIFIED')
+                        print('OUTPUT:', final)
+                        print('CLONE PLATES: 1')
+                        return final
+            except Exception as e:                         # noqa: BLE001
+                print('BATCH|log|轻量实例摆盘失败（%s），回退逐件克隆'
+                      % str(e)[:160])
+                if os.path.isfile(final):
+                    try:
+                        os.remove(final)
+                    except OSError:
+                        pass
+
         oriented_dir = os.path.join(tmp, 'oriented')
         prefer_items = bool(getattr(args, 'figurine_mode', 0))
         parts, declared = split_parts_for_pack(
@@ -3489,10 +3722,6 @@ def run_clone(model, args, count):
                   % (os.path.basename(model), declared, len(parts)))
         part_names = (unpack_3mf.build_item_names(model)
                       if prefer_items and declared == len(parts) else [])
-        base = os.path.splitext(os.path.basename(model))[0]
-        out_dir = (os.path.dirname(os.path.abspath(args.out)) if args.out
-                   else os.path.join(os.path.expanduser('~'), 'Desktop',
-                                     '切片文件'))
         classification = classify_figurine_parts(
             model, parts, bool(getattr(args, 'figurine_mode', 0)),
             body_min_ratio=getattr(
@@ -3520,8 +3749,22 @@ def run_clone(model, args, count):
                             keep_oriented_dir=oriented_dir)
             fp = footprint_of_3mf(single, args.slice_plate)
             oriented = res.get('oriented_stl')
+            if (
+                oriented
+                and not str(oriented).lower().endswith('.stl')
+            ):
+                extracted = unpack_3mf.export_printable_build_items(
+                    single,
+                    oriented_dir,
+                    prefix='%s_part%d' % (
+                        os.path.splitext(os.path.basename(model))[0], pi),
+                )
+                if extracted:
+                    oriented = extracted[0]
             if not fp or not oriented:
                 raise SliceError('无法测量零件占地，克隆失败')
+            if not str(oriented).lower().endswith('.stl'):
+                raise SliceError('克隆摆盘未取得 STL 几何')
             actions.extend(res.get('actions') or [])
             # 两者同时开启时，最少支撑负责方向，最省空间负责紧凑装箱。
             if (role != 'body'
@@ -3561,7 +3804,6 @@ def run_clone(model, args, count):
             raise SliceError(
                 '克隆摆盘未通过校验：已按自动选底面方向摆放，'
                 f'放不下 {count} 个；请减少数量后再试')
-        final = args.out or os.path.join(out_dir, f'{base}_x{count}.gcode.3mf')
         good = [p for p in plates
                 if p.get('verified') and p.get('out')
                 and os.path.isfile(p['out'])]
@@ -3604,7 +3846,7 @@ def build_parser():
     ap.add_argument(
         '--fast-pack', type=int, default=0,
         help='1 = 快速合盘：支撑允许重叠时跳过逐件切片，只切合并盘')
-    ap.add_argument('--gap', type=float, default=15.0, help='摆盘安全边距 mm')
+    ap.add_argument('--gap', type=float, default=3.0, help='摆盘安全边距 mm')
     ap.add_argument('--max-depth', type=int, default=3, help='递归扫描深度')
     ap.add_argument('--mesh-size', type=float, default=2.0,
                     help='STEP 网格尺寸上限')
@@ -3718,11 +3960,25 @@ def main():
             figurine=unpack_3mf.needs_assembly_export(args.model))
         if po:
             args.project_overrides = po
+    cache_key = None
+    if args.out:
+        try:
+            cache_key = _result_cache_key(args, args.model)
+            if _copy_cached_result(cache_key, args.out):
+                return
+        except (OSError, ValueError):
+            cache_key = None
     try:
         if args.clone and args.clone > 1:
-            run_clone(os.path.abspath(args.model), args, args.clone)
+            final = run_clone(os.path.abspath(args.model), args, args.clone)
+            if cache_key and final and os.path.isfile(final):
+                _store_cached_result(cache_key, args.model, final)
             return
-        slice_one(os.path.abspath(args.model), args, out=args.out)
+        result = slice_one(
+            os.path.abspath(args.model), args, out=args.out)
+        if cache_key and result and result.get('out'):
+            _store_cached_result(
+                cache_key, args.model, result['out'])
     except SliceError as e:
         _append_diagnostic(args, '切片', str(e))
         print('ERROR:', e)

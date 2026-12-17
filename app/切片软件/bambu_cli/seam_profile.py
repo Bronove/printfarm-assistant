@@ -8,6 +8,8 @@ oriented model and use a robust upper-middle perimeter (P75) to pick a band.
 
 import math
 import os
+import hashlib
+import json
 
 
 # Outer-loop perimeter in mm -> scarf length in mm.
@@ -23,6 +25,30 @@ SCARF_BANDS = (
 
 _SAMPLE_LEVELS = (0.10, 0.20, 0.30, 0.40, 0.50,
                   0.60, 0.70, 0.80, 0.90)
+_CACHE_VERSION = 'v1'
+
+
+def _content_digest(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _cache_path(digest):
+    base = (os.environ.get('LOCALAPPDATA')
+            or os.path.expanduser('~'))
+    return os.path.join(
+        base,
+        'PrintFarmAssistant',
+        'cache',
+        'seam-profile-' + _CACHE_VERSION,
+        digest + '.json',
+    )
 
 
 def choose_scarf_length(loop_perimeter_mm):
@@ -92,6 +118,18 @@ def inspect_model(path):
         return result
 
     try:
+        cache_path = _cache_path(_content_digest(path))
+    except OSError:
+        cache_path = ''
+    try:
+        with open(cache_path, encoding='utf-8') as handle:
+            cached = json.load(handle)
+        if isinstance(cached, dict) and cached.get('ok'):
+            return cached
+    except (OSError, ValueError):
+        pass
+
+    try:
         import numpy as np
         import trimesh
 
@@ -146,6 +184,15 @@ def inspect_model(path):
             'method': method,
             'band': '%.0f mm' % chosen,
         })
+        if cache_path:
+            try:
+                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                temp_path = cache_path + '.tmp'
+                with open(temp_path, 'w', encoding='utf-8') as handle:
+                    json.dump(result, handle, ensure_ascii=False)
+                os.replace(temp_path, cache_path)
+            except OSError:
+                pass
         return result
     except Exception as exc:  # noqa: BLE001
         result['error'] = str(exc)[:180]

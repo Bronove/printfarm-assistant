@@ -28,7 +28,7 @@ def _read_version():
                 return value
         except OSError:
             pass
-    return "1.6.0-beta.1"
+    return "1.7.0-beta.1"
 
 
 VERSION = _read_version()
@@ -53,6 +53,48 @@ def _startup(message):
         pass
 
 
+class _ResilientTextStream:
+    """Keep headless workers alive if the GUI-side stdout pipe disappears."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._failed = False
+
+    def write(self, value):
+        if self._failed or self._stream is None:
+            return len(value)
+        try:
+            return self._stream.write(value)
+        except (BrokenPipeError, OSError):
+            self._failed = True
+            self._stream = None
+            return len(value)
+
+    def flush(self):
+        if self._failed or self._stream is None:
+            return
+        try:
+            self._stream.flush()
+        except (BrokenPipeError, OSError):
+            self._failed = True
+            self._stream = None
+
+    def __getattr__(self, name):
+        if self._stream is None:
+            raise AttributeError(name)
+        return getattr(self._stream, name)
+
+
+_WORKER_FLAGS = (
+    "--choose-output",
+    "--slice-job",
+    "--slice-worker-server",
+)
+if any(flag in sys.argv for flag in _WORKER_FLAGS):
+    sys.stdout = _ResilientTextStream(sys.stdout)
+    sys.stderr = _ResilientTextStream(sys.stderr)
+
+
 _startup("launcher start")
 try:
     import server  # noqa: E402
@@ -67,8 +109,16 @@ if "--choose-output" in sys.argv:
     import native_dialog
     native_dialog.main()
     raise SystemExit(0)
+if "--slice-worker-server" in sys.argv:
+    import slice_worker
+    slice_worker.main()
+    raise SystemExit(0)
 if "--slice-job" in sys.argv:
-    server.CORE.module.run_slice_job()
+    try:
+        server.CORE.module.run_slice_job()
+    except BaseException:
+        _startup("slice worker fatal\n" + traceback.format_exc())
+        raise SystemExit(1)
     raise SystemExit(0)
 
 

@@ -14,9 +14,9 @@ The project uses an open-core distribution model:
 
 - The public slicing workspace, batch workflow, local bridge, and general user
   interface are open source.
-- The separately compiled multi-color planner/validator, optimizer and Bambu
-  desktop automation bridge are proprietary components and are not covered by
-  the MIT License.
+- The separately compiled layout planner, silhouette fill and packing search,
+  multi-color planner/validator, optimizer and Bambu desktop automation bridge
+  are proprietary components and are not covered by the MIT License.
 - The public UI exposes slicing workbench, multicolor and batch workspaces.
   Figurine mode and the floating assistant remain non-public.
 

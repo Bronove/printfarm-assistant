@@ -12,6 +12,7 @@ import re
 import struct
 import zipfile
 import io
+import uuid
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -29,7 +30,23 @@ _OBJECT_BLOCK_RE = re.compile(
 )
 _MESH_TAG_RE = re.compile(
     rb'<(?:[A-Za-z_][\w.-]*:)?mesh\b', re.IGNORECASE)
+_FAST_VERTEX_RE = re.compile(
+    rb'<vertex\s+x="([^"]+)"\s+y="([^"]+)"\s+z="([^"]+)"\s*/>',
+    re.IGNORECASE,
+)
 _COLOR_ANALYSIS_CACHE = {}
+_BUILD_ITEM_BOUNDS_CACHE = {}
+_MESH_COUNT_CACHE = {}
+_BUILD_ITEM_COUNT_CACHE = {}
+_PLATE_COUNT_CACHE = {}
+_PRINTABLE_PART_COUNT_CACHE = {}
+_FILAMENT_INFO_CACHE = {}
+_PAINT_MARKER_CACHE = {}
+
+
+def _project_cache_key(path):
+    stat = os.stat(path)
+    return os.path.abspath(path), stat.st_size, stat.st_mtime_ns
 
 
 def _local(tag):
@@ -408,6 +425,12 @@ def split_meshes(path, out_dir, prefix=None):
 def count_meshes(path):
     """返回 .3mf 里带 mesh 的对象数量（不含只做装配的容器）。"""
     try:
+        key = _project_cache_key(path)
+    except OSError:
+        return 0
+    if key in _MESH_COUNT_CACHE:
+        return _MESH_COUNT_CACHE[key]
+    try:
         with zipfile.ZipFile(path) as z:
             total = 0
             for model_name in _model_files(z):
@@ -425,6 +448,7 @@ def count_meshes(path):
                 else:
                     data = raw.decode('utf-8', 'ignore')
                     total += len(_find_objects_with_mesh(data))
+            _MESH_COUNT_CACHE[key] = total
             return total
     except (OSError, zipfile.BadZipFile):
         return 0
@@ -437,6 +461,12 @@ def count_build_items(path):
     count_meshes 会把它们算成 1 个，报告里的“几件”就不对。
     """
     try:
+        key = _project_cache_key(path)
+    except OSError:
+        return 0
+    if key in _BUILD_ITEM_COUNT_CACHE:
+        return _BUILD_ITEM_COUNT_CACHE[key]
+    try:
         with zipfile.ZipFile(path) as z:
             data = z.read('3D/3dmodel.model').decode('utf-8', 'ignore')
         root = ET.fromstring(data)
@@ -445,23 +475,35 @@ def count_build_items(path):
                 continue
             items = [c for c in el if _local(c.tag) == 'item']
             if items:
+                _BUILD_ITEM_COUNT_CACHE[key] = len(items)
                 return len(items)
     except (OSError, zipfile.BadZipFile, ET.ParseError):
         pass
-    return count_meshes(path)
+    value = count_meshes(path)
+    _BUILD_ITEM_COUNT_CACHE[key] = value
+    return value
 
 
 def count_plates(path):
     """返回 model_settings.config 里的盘数；没有配置时按 1 盘处理。"""
     try:
+        key = _project_cache_key(path)
+    except OSError:
+        return 1
+    if key in _PLATE_COUNT_CACHE:
+        return _PLATE_COUNT_CACHE[key]
+    try:
         with zipfile.ZipFile(path) as z:
             if 'Metadata/model_settings.config' not in z.namelist():
+                _PLATE_COUNT_CACHE[key] = 1
                 return 1
             data = z.read('Metadata/model_settings.config').decode(
                 'utf-8', 'ignore')
         root = ET.fromstring(data)
         n = sum(1 for el in root.iter() if _local(el.tag) == 'plate')
-        return max(1, n)
+        value = max(1, n)
+        _PLATE_COUNT_CACHE[key] = value
+        return value
     except (OSError, zipfile.BadZipFile, ET.ParseError):
         return 1
 
@@ -499,13 +541,23 @@ def count_printable_parts(path):
     item 数量。
     """
     try:
+        key = _project_cache_key(path)
+    except OSError:
+        return 0
+    if key in _PRINTABLE_PART_COUNT_CACHE:
+        return _PRINTABLE_PART_COUNT_CACHE[key]
+    try:
         with zipfile.ZipFile(path) as archive:
             if 'Metadata/model_settings.config' not in archive.namelist():
-                return count_parts_for_pack(path)
+                value = count_parts_for_pack(path)
+                _PRINTABLE_PART_COUNT_CACHE[key] = value
+                return value
             root = ET.fromstring(
                 archive.read('Metadata/model_settings.config'))
     except (OSError, ValueError, ET.ParseError, zipfile.BadZipFile):
-        return count_parts_for_pack(path)
+        value = count_parts_for_pack(path)
+        _PRINTABLE_PART_COUNT_CACHE[key] = value
+        return value
     count = 0
     for obj in root:
         if _local(obj.tag) != 'object':
@@ -515,7 +567,43 @@ def count_printable_parts(path):
                     and str(part.get('subtype') or 'normal_part')
                     == 'normal_part'):
                 count += 1
-    return count or count_parts_for_pack(path)
+    value = count or count_parts_for_pack(path)
+    _PRINTABLE_PART_COUNT_CACHE[key] = value
+    return value
+
+
+def project_has_painted_faces(path):
+    """Quickly detect Bambu per-face paint without parsing the whole mesh."""
+    try:
+        key = _project_cache_key(path)
+    except OSError:
+        return False
+    if key in _PAINT_MARKER_CACHE:
+        return _PAINT_MARKER_CACHE[key]
+    markers = (b'paint_color', b'mmu_segmentation')
+    found = False
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for name in archive.namelist():
+                if not name.lower().endswith('.model'):
+                    continue
+                tail = b''
+                with archive.open(name) as handle:
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        sample = tail + chunk
+                        if any(marker in sample for marker in markers):
+                            found = True
+                            break
+                        tail = sample[-32:]
+                if found:
+                    break
+    except (OSError, zipfile.BadZipFile):
+        found = False
+    _PAINT_MARKER_CACHE[key] = found
+    return found
 
 
 def project_overrides(path, figurine=False):
@@ -601,7 +689,7 @@ def project_overrides(path, figurine=False):
     return ';'.join(out)
 
 
-def project_filament_info(path):
+def project_filament_info(path, *, deep=True):
     """读取 3MF 的耗材槽位和零件颜色绑定。
 
     多色手办一旦拆 STL 或只加载一个耗材预设，颜色绑定会丢失；
@@ -618,6 +706,13 @@ def project_filament_info(path):
         'multicolor': False,
         'single_filament': False,
     }
+    try:
+        cache_key = (_project_cache_key(path), bool(deep))
+    except OSError:
+        return info
+    cached = _FILAMENT_INFO_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
     try:
         with zipfile.ZipFile(path) as z:
             if 'Metadata/project_settings.config' in z.namelist():
@@ -661,6 +756,32 @@ def project_filament_info(path):
                 info['used_extruders'] = sorted(used)
     except (OSError, ValueError, ET.ParseError, zipfile.BadZipFile):
         return info
+    configured_slots = max(
+        len(info['colors']),
+        len(info['types']),
+        len(info['used_extruders']),
+    )
+    if (
+        configured_slots <= 1
+        or not project_has_painted_faces(path)
+    ):
+        used = sorted(info['used_extruders'])
+        info['color_classes'] = list(used)
+        info['used_colors'] = sorted({
+            str(info['colors'][slot - 1]).strip().upper()
+            for slot in used
+            if 0 < slot <= len(info['colors'])
+        })
+        info['used_types'] = sorted({
+            str(info['types'][slot - 1]).strip().upper()
+            for slot in used
+            if 0 < slot <= len(info['types'])
+        })
+        info['single_filament'] = True
+        info['multicolor'] = len(used) > 1
+        info['single_filament'] = not info['multicolor']
+        _FILAMENT_INFO_CACHE[cache_key] = dict(info)
+        return info
     color_analysis = project_color_analysis(path)
     info['face_paint'] = bool(color_analysis.get('face_paint'))
     info['painted_triangles'] = int(
@@ -691,6 +812,7 @@ def project_filament_info(path):
         ))
     # Bambu 的颜色数组常带未使用槽位；只有实际物料的绑定才决定是否受保护。
     info['multicolor'] = not info['single_filament']
+    _FILAMENT_INFO_CACHE[cache_key] = dict(info)
     return info
 
 
@@ -1110,6 +1232,179 @@ def export_printable_build_items(path, out_dir, prefix=None):
         return out
 
 
+def clone_build_item_instances(
+    path,
+    out_path,
+    placements,
+    *,
+    world_vertices=None,
+):
+    """Clone one build item as lightweight 3MF instances.
+
+    placements: [(x, y, rotation)] where x/y is the target minimum corner in
+    millimetres and rotation is a clockwise quarter-turn count (0..3). The
+    source mesh is stored only once; Bambu Studio receives multiple build items
+    referencing that mesh.
+    """
+    rows = inspect_build_items(path, bounds_only=True)
+    if len(rows) != 1:
+        raise ValueError('轻量克隆当前只支持单个顶层对象')
+    bounds = rows[0]
+    source_min = np.asarray(bounds['min'], dtype=np.float64)
+    source_max = np.asarray(bounds['max'], dtype=np.float64)
+    local_world_xy = None
+    if world_vertices is not None:
+        world_xy = np.asarray(
+            world_vertices,
+            dtype=np.float64,
+        ).reshape(-1, 3)[:, :2]
+        if len(world_xy):
+            local_world_xy = world_xy - world_xy.min(axis=0)
+    with zipfile.ZipFile(path) as source:
+        model_name = '3D/3dmodel.model'
+        model_xml = source.read(model_name).decode('utf-8')
+        build_match = re.search(
+            r'<build\b[^>]*>.*?</build>', model_xml, re.DOTALL)
+        if not build_match:
+            raise ValueError('3MF 缺少 build 节点')
+        item_match = re.search(
+            r'<item\b[^>]*/>', build_match.group(0), re.DOTALL)
+        if not item_match:
+            raise ValueError('3MF 缺少 build item')
+        template = item_match.group(0)
+        transform_match = re.search(
+            r'transform="([^"]+)"', template)
+        if not transform_match:
+            raise ValueError('3MF build item 缺少 transform')
+        base_transform = _transform(transform_match.group(1))
+
+        item_blocks = []
+        for x, y, rotation in placements:
+            normalize = np.eye(4, dtype=np.float64)
+            normalize[:3, 3] = -source_min
+            rotation_value = float(rotation or 0)
+            rounded_rotation = int(round(rotation_value))
+            angle_degrees = (
+                rounded_rotation * 90.0
+                if (
+                    abs(rotation_value - rounded_rotation) <= 1e-6
+                    and 0 <= rounded_rotation <= 3
+                )
+                else rotation_value
+            ) % 360.0
+            rotate = np.eye(4, dtype=np.float64)
+            width = float(source_max[0] - source_min[0])
+            depth = float(source_max[1] - source_min[1])
+            angle = np.radians(angle_degrees)
+            cosine = float(np.cos(angle))
+            sine = float(np.sin(angle))
+            rotate[:2, :2] = np.array([
+                [cosine, -sine],
+                [sine, cosine],
+            ])
+            corners = (
+                local_world_xy
+                if local_world_xy is not None
+                else np.array([
+                    [0.0, 0.0],
+                    [width, 0.0],
+                    [0.0, depth],
+                    [width, depth],
+                ])
+            )
+            rotated_corners = corners @ rotate[:2, :2].T
+            target = np.eye(4, dtype=np.float64)
+            target[:3, 3] = (
+                float(x) - float(rotated_corners[:, 0].min()),
+                float(y) - float(rotated_corners[:, 1].min()),
+                0.0,
+            )
+            matrix = target @ rotate @ normalize @ base_transform
+            raw = [
+                matrix[0, 0], matrix[1, 0], matrix[2, 0],
+                matrix[0, 1], matrix[1, 1], matrix[2, 1],
+                matrix[0, 2], matrix[1, 2], matrix[2, 2],
+                matrix[0, 3], matrix[1, 3], matrix[2, 3],
+            ]
+            block = re.sub(
+                r'p:UUID="[^"]+"',
+                'p:UUID="%s"' % uuid.uuid4(),
+                template,
+            )
+            block = re.sub(
+                r'transform="[^"]+"',
+                'transform="%s"' % ' '.join(
+                    ('%.9g' % value) for value in raw),
+                block,
+                count=1,
+            )
+            item_blocks.append(block)
+        new_build = build_match.group(0)
+        first_item = item_match.group(0)
+        new_build = new_build.replace(
+            first_item,
+            '\r\n  '.join(item_blocks),
+            1,
+        )
+        model_xml = (
+            model_xml[:build_match.start()]
+            + new_build
+            + model_xml[build_match.end():]
+        )
+
+        config_name = 'Metadata/model_settings.config'
+        try:
+            config_xml = source.read(config_name).decode('utf-8')
+        except KeyError:
+            config_xml = ''
+        if config_xml:
+            instance_match = re.search(
+                r'<model_instance>.*?</model_instance>',
+                config_xml,
+                re.DOTALL,
+            )
+            if instance_match:
+                template_instance = instance_match.group(0)
+                identify_match = re.search(
+                    r'key="identify_id" value="(\d+)"',
+                    template_instance,
+                )
+                identify_base = (
+                    int(identify_match.group(1)) + 1
+                    if identify_match else 1000
+                )
+                instances = []
+                for index in range(len(placements)):
+                    instance = re.sub(
+                        r'key="instance_id" value="\d+"',
+                        'key="instance_id" value="%d"' % index,
+                        template_instance,
+                    )
+                    instance = re.sub(
+                        r'key="identify_id" value="\d+"',
+                        'key="identify_id" value="%d"'
+                        % (identify_base + index),
+                        instance,
+                    )
+                    instances.append(instance)
+                config_xml = config_xml.replace(
+                    template_instance,
+                    '\r\n'.join(instances),
+                    1,
+                )
+
+        with zipfile.ZipFile(out_path, 'w') as target:
+            for info in source.infolist():
+                if info.filename == model_name:
+                    data = model_xml.encode('utf-8')
+                elif info.filename == config_name and config_xml:
+                    data = config_xml.encode('utf-8')
+                else:
+                    data = source.read(info.filename)
+                target.writestr(info, data)
+    return out_path
+
+
 def _load_roots_and_items(z):
     """读取对象、主模型 build item、实际 zip 路径和 XML 根节点。"""
     roots = {}
@@ -1159,7 +1454,102 @@ def _write_binary_stl(path, vertices, faces):
             f.write(struct.pack('<H', 0))
 
 
-def inspect_build_items(path):
+def _fast_single_build_item_bounds(path):
+    """Fast bounds for one top-level build item with one mesh/component tree."""
+    stat = os.stat(path)
+    cache_key = (os.path.abspath(path), stat.st_size, stat.st_mtime_ns)
+    cached = _BUILD_ITEM_BOUNDS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        with zipfile.ZipFile(path) as z:
+            main_name = '3D/3dmodel.model'
+            main_root = ET.fromstring(z.read(main_name))
+            build_items = []
+            for el in main_root.iter():
+                if _local(el.tag) == 'build':
+                    build_items = [
+                        child for child in el
+                        if _local(child.tag) == 'item'
+                    ]
+                    break
+            if len(build_items) != 1:
+                return None
+            item = build_items[0]
+            base_transform = _transform(item.get('transform'))
+            main_objects = {
+                str(obj.get('id')): obj
+                for obj in main_root.iter()
+                if _local(obj.tag) == 'object' and obj.get('id')
+            }
+            outer = main_objects.get(str(item.get('objectid')))
+            if outer is None:
+                return None
+            component_models = []
+            for child in outer:
+                if _local(child.tag) == 'components':
+                    for comp in child:
+                        if _local(comp.tag) != 'component':
+                            continue
+                        model_name = (
+                            comp.get(_PNS + 'path')
+                            or comp.get('path')
+                            or main_name
+                        )
+                        component_models.append((
+                            str(model_name).lstrip('/'),
+                            str(comp.get('objectid')),
+                            base_transform @ _transform(comp.get('transform')),
+                        ))
+            if not component_models:
+                component_models = [(
+                    main_name,
+                    str(item.get('objectid')),
+                    base_transform,
+                )]
+            points = []
+            for model_name, _object_id, transform in component_models:
+                raw = z.read(model_name)
+                if raw.count(b'<object ') != 1 or b'<component ' in raw:
+                    return None
+                vertices = _FAST_VERTEX_RE.findall(raw)
+                if not vertices:
+                    return None
+                array = np.asarray(vertices, dtype=np.float64)
+                if array.ndim != 2 or array.shape[1] != 3:
+                    return None
+                points.append(
+                    array @ transform[:3, :3].T
+                    + transform[:3, 3]
+                )
+            vertices = np.vstack(points)
+            minimum = vertices.min(axis=0)
+            maximum = vertices.max(axis=0)
+            rows = [{
+                'index': 1,
+                'name': build_item_names(path)[0],
+                'object_id': str(item.get('objectid')),
+                'volume_mm3': 0.0,
+                'area_mm2': 0.0,
+                'min': [float(v) for v in minimum],
+                'max': [float(v) for v in maximum],
+                'min_z': float(minimum[2]),
+                'max_z': float(maximum[2]),
+            }]
+            _BUILD_ITEM_BOUNDS_CACHE[cache_key] = rows
+            return rows
+    except (
+        OSError, KeyError, ValueError, IndexError,
+        zipfile.BadZipFile, ET.ParseError,
+    ):
+        return None
+
+
+def inspect_build_items(path, *, bounds_only=False):
+    if bounds_only:
+        fast = _fast_single_build_item_bounds(path)
+        if fast is not None:
+            return fast
     """返回每个顶层 build item 的世界坐标包围盒、体积和最低 Z。"""
     rows = []
     try:

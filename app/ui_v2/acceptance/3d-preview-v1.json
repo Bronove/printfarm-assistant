@@ -1,0 +1,68 @@
+{
+  "name": "PrintFarm Assistant 3D Preview Acceptance",
+  "version": "1.0.0",
+  "standards": {
+    "iso_suite": "ISO/IEC 25422:2025 — 3D Manufacturing Format (3MF) specification suite",
+    "iso_suite_url": "https://3mf.io/specification/",
+    "core": "3MF Core Specification 1.4.0",
+    "core_url": "https://github.com/3MFConsortium/spec_core/releases/download/1.4.0/3MF.Core.Specification_v1.4.0.pdf",
+    "slice": "3MF Slice Extension 1.0.2",
+    "slice_url": "https://3mf.io/spec/slice-v1-0-2/",
+    "toolpath": "3MF Toolpath Extension 1.0.0",
+    "toolpath_url": "https://3mf.io/spec/toolpath-extension/",
+    "conformance": "3MF Conformance Test Suites 2.4.1",
+    "conformance_url": "https://github.com/3MFConsortium/test_suites/releases/tag/v2.4.1",
+    "bambu_reference": "Bambu Studio GCodeProcessor/GCodeViewer",
+    "bambu_reference_url": "https://github.com/bambulab/BambuStudio/blob/master/src/slic3r/GUI/GCodeViewer.cpp",
+    "license_note": "Bambu Studio is AGPL-3.0. Its output may be used as a local golden reference; its code is not copied into this project."
+  },
+  "mesh": {
+    "require_manifold_edges": true,
+    "require_consistent_winding": true,
+    "require_positive_volume": true,
+    "max_reported_errors": 20
+  },
+  "toolpath": {
+    "require_positive_layer_height": true,
+    "require_monotonic_ztop": true,
+    "require_nonempty_layers": true,
+    "require_closed_outer_walls": true,
+    "require_finite_segments": true,
+    "max_seam_layer_index_exclusive": true
+  },
+  "visual": {
+    "min_width": 480,
+    "min_height": 320,
+    "dark_max_channel": 70,
+    "dark_ratio_min": 0.0,
+    "dark_ratio_max": 0.95,
+    "pixel_std_min": 12,
+    "bright_ratio_min": 0.01,
+    "saturated_ratio_min": 0.006,
+    "seam_color": [255, 255, 255],
+    "seam_tolerance": 12,
+    "seam_min_pixels": 12,
+    "seam_min_components": 4,
+    "feature_colors": [
+      [255, 104, 23],
+      [213, 35, 45],
+      [255, 210, 31],
+      [5, 223, 23]
+    ],
+    "feature_tolerance": 55,
+    "feature_min_pixels": 500,
+    "slider_max_width_px": 24,
+    "slider_min_aspect": 3
+  },
+  "performance": {
+    "synthetic_layers": 200,
+    "synthetic_segments_per_layer": 500,
+    "parse_max_ms": 2000,
+    "layer_payload_max_ms": 200,
+    "fast_artifact_first_layer_max_ms": 1000,
+    "fast_artifact_switch_max_ms": 500,
+    "first_interactive_max_ms": 3000,
+    "toolpath_ready_max_ms": 7000,
+    "layer_feedback_max_ms": 500
+  }
+}

@@ -1,6 +1,9 @@
 import type {
+  AiAssistantConfig,
+  AiAssistantResult,
   BatchMergeItem,
   FileParameterSummary,
+  LayoutMode,
   SliceSettings,
   WorkspaceMode,
 } from "./types";
@@ -12,7 +15,15 @@ export interface BridgeConfig {
   process: string;
   filament: string;
   bed: string;
+  layoutMode?: LayoutMode;
+  layoutModes?: Partial<Record<WorkspaceMode, LayoutMode>>;
+  layoutModeNeedsMigration?: boolean;
   outputDir: string;
+  toolbox?: {
+    hideSeam: boolean;
+    topIroning: boolean;
+    smoothCoefficient?: string;
+  };
 }
 
 export interface BridgeImportedFile {
@@ -37,6 +48,12 @@ export interface BridgeTask {
   outputDir: string;
   startedAt: number;
   finishedAt: number | null;
+  sliceEngine?: "orca" | "bambu" | "";
+  artifacts?: Partial<Record<"gcode" | "editable", {
+    name: string;
+    size: number;
+    files?: Array<{ name: string; size: number }>;
+  }>>;
   results?: Array<{
     file?: string;
     slice_checked?: boolean;
@@ -57,6 +74,161 @@ export interface BridgeTask {
       outputPlate?: number;
     }>;
   }>;
+  nativePlateStats?: Array<{
+    plate: number;
+    name: string;
+    objects: number;
+    summary: Record<string, unknown>;
+    statsError?: string;
+  }>;
+}
+
+export function getSliceArtifactUrl(
+  taskId: string,
+  kind: "gcode" | "editable",
+) {
+  return `${bridgeBase()}/api/result-file?${new URLSearchParams({
+    task: taskId,
+    kind,
+  }).toString()}`;
+}
+
+export function getSliceBundleUrl(
+  taskId: string,
+  kind: "gcode" | "editable",
+) {
+  return `${bridgeBase()}/api/result-bundle?${new URLSearchParams({
+    task: taskId,
+    kind,
+  }).toString()}`;
+}
+
+export function getSliceGcodeUrl(taskId: string, plate = 1) {
+  return `${bridgeBase()}/api/result-gcode?${new URLSearchParams({
+    task: taskId,
+    plate: String(Math.max(1, plate)),
+  }).toString()}`;
+}
+
+export function getSliceToolpathUrl(
+  taskId: string,
+  plate = 1,
+  layer = -1,
+) {
+  return `${bridgeBase()}/api/result-toolpath?${new URLSearchParams({
+    task: taskId,
+    plate: String(Math.max(1, plate)),
+    layer: String(layer),
+  }).toString()}`;
+}
+
+export function getSliceToolpathBufferUrl(taskId: string, plate = 1) {
+  return `${bridgeBase()}/api/result-toolpath-buffer?${new URLSearchParams({
+    task: taskId,
+    plate: String(Math.max(1, plate)),
+  }).toString()}`;
+}
+
+export interface LayoutPreviewItem {
+  name: string;
+  source: string;
+  color: string;
+  polygon: Array<[number, number]>;
+  rotation: number;
+  x: number;
+  y: number;
+  placeholder: boolean;
+  mesh_id?: string;
+  footprint_kind?: "body" | "support-projection" | "wipe-tower";
+}
+
+export interface LayoutPreviewPlate {
+  plate: number;
+  fill: number;
+  items: LayoutPreviewItem[];
+}
+
+export interface LayoutPreviewData {
+  kind: "fast-top-view";
+  approximate: boolean;
+  mode: string;
+  plate_size: [number, number];
+  plates: LayoutPreviewPlate[];
+  total_plates: number;
+  total_items: number;
+  elapsed_ms: number;
+  cache_hits: number;
+  step_conversion_pending?: boolean;
+  warnings: string[];
+  fill_capacity: Record<string, number>;
+  fill_analysis?: Record<string, {
+    capacity: number;
+    theoreticalAreaBound: number;
+    contourAreaMm2: number;
+    contourUtilization: number;
+    rotations: number[];
+    strategy: string;
+  }>;
+  source_layout_preserved: boolean;
+  note: string;
+  footprint_note?: string;
+  mesh_assets?: Record<string, {
+    vertices: number[];
+    indices: number[];
+    triangle_count: number;
+    source_triangle_count?: number;
+    decimated?: boolean;
+    bounds: [number, number, number];
+    placeholder?: boolean;
+    silhouettes?: Record<string, Array<[number, number]>>;
+  }>;
+  layout_mode?: LayoutMode | "";
+  support_projected_area?: number;
+  support_area_source?: "mesh" | "not-computed" | "disabled";
+}
+
+export interface LayoutCandidate {
+  mode: LayoutMode;
+  label: string;
+  description: string;
+  available: boolean;
+  unavailableReason?: string;
+  metrics: {
+    plates: number;
+    items: number;
+    averageFill: number;
+    supportArea: number;
+    supportAreaSource: "mesh" | "not-computed" | "disabled";
+    outOfBoundsItems: number;
+    supportRisk: "low" | "medium" | "high" | "unavailable";
+  };
+  preview: LayoutPreviewData;
+}
+
+export interface LayoutValidation {
+  id: string;
+  taskId: string;
+  artifact: string;
+  status: "running" | "done" | "error" | "cancelled";
+  progress: number;
+  message: string;
+  startedAt: number;
+  finishedAt: number | null;
+  totalPlates: number;
+  plates: Array<{
+    plate: number;
+    name: string;
+    objects: number;
+    summary: Record<string, unknown>;
+    statsError?: string;
+  }>;
+  error: string;
+}
+
+export interface OnboardingState {
+  status: "first_install" | "updated" | "none";
+  current_version: string;
+  last_seen_version: string;
 }
 
 export interface BridgeState {
@@ -141,6 +313,140 @@ function uploadModelFile(
 
 export async function getBridgeConfig() {
   return request<BridgeConfig & { ok: true }>("/api/config");
+}
+
+export async function setLayoutModePreference(
+  mode: WorkspaceMode,
+  layoutMode: LayoutMode,
+) {
+  return request<{
+    ok: true;
+    layoutModes: Partial<Record<WorkspaceMode, LayoutMode>>;
+  }>("/api/layout-mode", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode, layoutMode }),
+  });
+}
+
+export async function getAiConfig() {
+  return request<AiAssistantConfig & { ok: true }>("/api/ai/config");
+}
+
+export async function saveAiConfig(input: {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+  timeoutSeconds: number;
+  apiKey?: string;
+  clearApiKey?: boolean;
+}) {
+  return request<AiAssistantConfig & { ok: true }>("/api/ai/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function testAiConnection() {
+  return request<{
+    ok: true;
+    reply: string;
+    elapsedMs: number;
+  }>("/api/ai/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+}
+
+export async function askAiAssistant(input: {
+  text: string;
+  settings: SliceSettings;
+  models: string[];
+  task: { status: string };
+}) {
+  return request<AiAssistantResult & { ok: true }>("/api/ai/assistant", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function getLayoutPreview(input: {
+  mode: WorkspaceMode;
+  models: Array<{ path: string; color?: string }>;
+  settings: SliceSettings;
+  batchItems?: BatchMergeItem[];
+  includeMeshes?: boolean;
+  fastLayout?: boolean;
+}) {
+  return request<LayoutPreviewData & { ok: true }>("/api/layout-preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function getLayoutCandidates(input: {
+  mode: WorkspaceMode;
+  models: Array<{ path: string; color?: string }>;
+  settings: SliceSettings;
+  batchItems?: BatchMergeItem[];
+}) {
+  return request<{
+    ok: true;
+    kind: "layout-candidates";
+    mode: WorkspaceMode;
+    candidates: LayoutCandidate[];
+    note: string;
+  }>("/api/layout-candidates", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function startLayoutValidation(taskId: string) {
+  return request<{
+    ok: true;
+    validation: LayoutValidation | null;
+  }>("/api/layout-validation/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ taskId }),
+  });
+}
+
+export async function getLayoutValidation() {
+  return request<{
+    ok: true;
+    validation: LayoutValidation | null;
+  }>("/api/layout-validation/state");
+}
+
+export async function cancelLayoutValidation() {
+  return request<{
+    ok: true;
+    cancelled: boolean;
+    validation: LayoutValidation | null;
+  }>("/api/layout-validation/cancel", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+}
+
+export async function getOnboardingState() {
+  return request<OnboardingState & { ok: true }>("/api/onboarding");
+}
+
+export async function acknowledgeOnboarding(version: string) {
+  return request<OnboardingState & { ok: true }>("/api/onboarding/ack", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ version }),
+  });
 }
 
 export async function uploadModels(

@@ -1,11 +1,15 @@
+import { useEffect } from "react";
 import Button from "./ui/Button";
+import LayoutPlanPicker from "./LayoutPlanPicker";
 import MagicToolbox from "./MagicToolbox";
 import NumberField from "./ui/NumberField";
 import Switch from "./ui/Switch";
-import { CheckIcon, ChevronIcon, FolderIcon, PrinterIcon } from "./ui/icons";
+import { ChevronIcon, FolderIcon, PrinterIcon } from "./ui/icons";
 import useSmoothWheel from "../hooks/useSmoothWheel";
+import type { LayoutCandidate } from "../bridge";
 import type {
   InfillPattern,
+  LayoutMode,
   MulticolorStrategy,
   SliceSettings,
   SupportMode,
@@ -23,10 +27,12 @@ export default function SettingsPanel({
   actionHint,
   outputDir,
   onChange,
-  onGenerate,
-  onCancel,
   onOpenOutput,
   onChooseOutput,
+  layoutCandidates,
+  selectedLayoutMode,
+  layoutCandidatesLoading,
+  onSelectLayoutMode,
 }: {
   mode: WorkspaceMode;
   hasModels: boolean;
@@ -38,23 +44,17 @@ export default function SettingsPanel({
   actionHint: string;
   outputDir: string;
   onChange: <K extends keyof SliceSettings>(key: K, value: SliceSettings[K]) => void;
-  onGenerate: () => void;
-  onCancel: () => void;
   onOpenOutput: () => void;
   onChooseOutput: () => void;
+  layoutCandidates: LayoutCandidate[];
+  selectedLayoutMode: LayoutMode;
+  layoutCandidatesLoading: boolean;
+  onSelectLayoutMode: (mode: LayoutMode) => void;
 }) {
   const scrollRef = useSmoothWheel<HTMLElement>();
-  const actionLabel = busy
-    ? "停止切片"
-    : mode === "batch"
-      ? settings.batchOutputMode === "combined"
-        ? "生成可编辑 3MF"
-        : "开始批量切片"
-      : mode === "multicolor"
-        ? "开始多色排盘"
-      : mode === "figurine"
-        ? "生成手办切片"
-      : "开始切片";
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [hasModels, mode, scrollRef]);
   const supportOptions: Array<{ value: SupportMode; label: string }> = [
     { value: "tree_plate", label: "树状支撑（仅打印板生成）" },
     { value: "tree_all", label: "树状支撑（全模型生成）" },
@@ -69,9 +69,6 @@ export default function SettingsPanel({
     { value: "honeycomb", label: "蜂窝" },
     { value: "cubic", label: "立方体" },
   ];
-  const canOptimizeGeometry = (
-    settings.outputMode === "gcode" && mode !== "figurine"
-  );
   const policyOverrideCount = settings.parameterPolicy
     ? Object.values(settings.parameterPolicy.overrides).filter(Boolean).length
     : 0;
@@ -83,9 +80,22 @@ export default function SettingsPanel({
           <span className="panel-kicker">第 2 步</span>
           <h2 id="settings-title">排盘参数</h2>
         </div>
-        <span className="settings-panel__status">
-          <span aria-hidden="true" /> 参数已就绪
-        </span>
+        {settings.parameterPolicy ? (
+          <span
+            className="parameter-source-chip"
+            title={
+              settings.parameterPolicy.mode === "habit"
+                ? "本次所有模型使用左侧参数"
+                : "未覆盖的工艺参数继续沿用 3MF"
+            }
+          >
+            {settings.parameterPolicy.mode === "file"
+              ? "跟随文件"
+              : settings.parameterPolicy.mode === "habit"
+                ? "我的习惯"
+                : `覆盖 ${policyOverrideCount} 项`}
+          </span>
+        ) : null}
       </div>
 
       <div className="setting-group">
@@ -110,30 +120,28 @@ export default function SettingsPanel({
         </label>
       </div>
 
-      <div className="mode-note">
-        <strong>
-          {mode === "workbench"
-            ? "简单文件流程"
-            : mode === "multicolor"
+      {mode !== "workbench" ? (
+        <div className="mode-note">
+          <strong>
+            {mode === "multicolor"
               ? "多色分类摆盘"
               : mode === "figurine"
                 ? "手办稳定朝向"
-              : settings.batchOutputMode === "combined"
-                ? "多文件合并排盘"
-                : "批量统一参数"}
-        </strong>
-        <span>
-          {mode === "workbench"
-            ? "不拆件、不主动重排，直接按当前朝向切片。"
-            : mode === "multicolor"
+                : settings.batchOutputMode === "combined"
+                  ? "多文件合并排盘"
+                  : "批量统一参数"}
+          </strong>
+          <span>
+            {mode === "multicolor"
               ? "先按颜色和策略生成布局，再由助手调用 Bambu 开启支撑试切检修。"
               : mode === "figurine"
                 ? "优先保留原姿态，复杂支撑方向会单独提示。"
-              : settings.batchOutputMode === "combined"
-                ? "按数量展开文件，生成一个可在 Bambu Studio 继续编辑的多盘工程。"
-                : "所有文件沿用右侧同一套参数连续切片。"}
-        </span>
-      </div>
+                : settings.batchOutputMode === "combined"
+                  ? "按数量展开文件，生成一个可在 Bambu Studio 继续编辑的多盘工程。"
+                  : "所有文件沿用左侧同一套参数连续切片。"}
+          </span>
+        </div>
+      ) : null}
 
       {mode === "batch" ? (
         <div className="setting-group">
@@ -212,29 +220,6 @@ export default function SettingsPanel({
         </div>
       ) : null}
 
-      {settings.parameterPolicy ? (
-        <div className="parameter-source-note">
-          <span className="parameter-source-note__icon" aria-hidden="true">
-            <CheckIcon />
-          </span>
-          <span>
-            <strong>
-              参数来源：
-              {settings.parameterPolicy.mode === "file"
-                ? "跟随文件"
-                : settings.parameterPolicy.mode === "habit"
-                  ? "我的习惯"
-                  : `逐项覆盖 ${policyOverrideCount} 项`}
-            </strong>
-            <small>
-              {settings.parameterPolicy.mode === "habit"
-                ? "本次所有模型使用右侧参数"
-                : "未覆盖的工艺参数继续沿用 3MF"}
-            </small>
-          </span>
-        </div>
-      ) : null}
-
       <div className="setting-group parameter-group">
         <span className="setting-group__label">切片参数</span>
         <div className="parameter-grid">
@@ -289,14 +274,23 @@ export default function SettingsPanel({
         </div>
       </div>
 
+      <LayoutPlanPicker
+        candidates={layoutCandidates}
+        selected={selectedLayoutMode}
+        loading={layoutCandidatesLoading}
+        onSelect={onSelectLayoutMode}
+      />
+
       <MagicToolbox
         hideSeam={settings.hideSeam}
         topIroning={settings.topIroning}
+        smoothCoefficient={settings.smoothCoefficient}
         disabled={busy}
         onChange={onChange}
+        onSmoothChange={(value) => onChange("smoothCoefficient", value)}
       />
 
-      <details className="advanced-settings" open>
+      <details className="advanced-settings">
         <summary>更多切片参数</summary>
         <div className="advanced-settings__body">
           <label className={`parameter-select${recentKeys.includes("material") ? " is-synced" : ""}`}>
@@ -326,25 +320,21 @@ export default function SettingsPanel({
               <option value="Engineering Plate">工程板</option>
             </select>
           </label>
-          {mode === "batch" && settings.batchOutputMode === "combined" ? (
-            <div className="parameter-select">
-              <span>输出</span>
-              <span className="parameter-select__value">可编辑多盘 3MF</span>
-            </div>
-          ) : (
-            <label className={`parameter-select${recentKeys.includes("outputMode") ? " is-synced" : ""}`}>
-              <span>输出</span>
-              <select
-                aria-label="输出类型"
-                value={settings.outputMode}
-                disabled={busy}
-                onChange={(event) => onChange("outputMode", event.target.value as "gcode" | "3mf")}
-              >
-                <option value="gcode">可直接打印 G-code 3MF</option>
-                <option value="3mf">仅生成可编辑 3MF</option>
-              </select>
-            </label>
-          )}
+          <label className="parameter-select">
+            <span>交付</span>
+            <select
+              aria-label="交付方式"
+              value={settings.outputMode}
+              disabled={busy}
+              onChange={(event) => onChange(
+                "outputMode",
+                event.target.value as "gcode" | "3mf",
+              )}
+            >
+              <option value="3mf">可编辑工程（推荐）</option>
+              <option value="gcode">直接切片打印包</option>
+            </select>
+          </label>
           <NumberField
             label="克隆数量"
             value={settings.clone}
@@ -357,45 +347,14 @@ export default function SettingsPanel({
             onChange={(value) => onChange("clone", value)}
           />
           <Switch
-            checked={settings.tightPacking}
-            onChange={(checked) => onChange("tightPacking", checked)}
-            label="最省空间"
-            description={canOptimizeGeometry
-              ? "紧凑摆盘，优先减少盘数"
-              : "需切换为可直接打印 G-code"}
-            disabled={!canOptimizeGeometry || busy}
-          />
-          <Switch
-            checked={settings.minSupport}
-            onChange={(checked) => onChange("minSupport", checked)}
-            label="最少支撑"
-            description={canOptimizeGeometry
-              ? "多比较方向，耗时更长"
-              : "需切换为可直接打印 G-code"}
-            disabled={!canOptimizeGeometry || busy}
+            checked={settings.orientation}
+            onChange={(checked) => onChange("orientation", checked)}
+            label="自动定向"
+            description="仅调整稳定朝向；最少支撑方案也会遵守"
+            disabled={busy}
           />
         </div>
       </details>
-
-      <div className="setting-group setting-group--well">
-        <Switch
-          checked={settings.autoArrange}
-          onChange={(checked) => onChange("autoArrange", checked)}
-          label="交给 Bambu 自动排列"
-          description="助手先固定稳定朝向"
-          help="助手先把稳定的大面朝下，再由 Bambu 摆放；已经整理好的整盘工程建议关闭。"
-          disabled={busy}
-        />
-        <span className="setting-divider" />
-        <Switch
-          checked={settings.orientation}
-          onChange={(checked) => onChange("orientation", checked)}
-          label="自动定向"
-          description="先找稳定大面"
-          help="关闭后严格保留模型当前朝向，适合已经人工确认过摆放的工程。"
-          disabled={busy}
-        />
-      </div>
 
       <div className="setting-group">
         <span className="setting-group__label">输出位置</span>
@@ -409,17 +368,7 @@ export default function SettingsPanel({
         </div>
       </div>
 
-      <div className="action-dock">
-        <p className="action-hint">{actionHint}</p>
-        <Button
-          variant={busy ? "secondary" : "primary"}
-          fullWidth
-          disabled={!busy && !hasModels}
-          onClick={busy ? onCancel : onGenerate}
-        >
-          {actionLabel}
-        </Button>
-      </div>
+      <p className="action-hint">{actionHint}</p>
     </aside>
   );
 }

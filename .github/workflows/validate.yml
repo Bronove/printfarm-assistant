@@ -51,6 +51,11 @@ jobs:
           PRINTFARM_PYTHON: python
         run: npm run test:backend
 
+      - name: Quality acceptance
+        env:
+          PRINTFARM_PYTHON: python
+        run: npm run test:quality
+
       - name: Python syntax check
         working-directory: .
         run: python -m compileall -q app/ui_v2 app/切片软件

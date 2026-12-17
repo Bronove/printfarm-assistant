@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -35,10 +36,11 @@ LEGACY_DIR = APP_DIR if FROZEN else DATA_DIR
 LEGACY_APP = DATA_DIR / "切片软件.pyw"
 CLI_DIR = DATA_DIR / "bambu_cli"
 CONFIG_PATH = LEGACY_DIR / "config.json"
+ONBOARDING_NAME = "onboarding.json"
 PROTECTED_CORE_NAME = "protected_core.exe"
 PROTECTED_CORE_HASH_NAME = "protected_core.sha256"
-PROTECTED_CORE_PROTOCOL = "printfarm-multicolor/1"
-PROTECTED_CORE_VERSION = "1.0.0"
+PROTECTED_CORE_PROTOCOL = "printfarm-layout/2"
+PROTECTED_CORE_VERSION = "2.0.0"
 UPLOAD_ROOT = (
     Path(tempfile.gettempdir()) / "tuozhu_ui_v2_uploads"
     if FROZEN else ROOT / ".uploads"
@@ -52,6 +54,7 @@ USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("PRINTFARM_DATA_DIR", str(USER_DATA_DIR))
 
 from local_log import log_event, log_exception  # noqa: E402
+import native_layout  # noqa: E402
 
 for path in (LEGACY_DIR, CLI_DIR, ROOT.parent / "build_tools"):
     if str(path) not in sys.path:
@@ -163,7 +166,52 @@ def _app_version():
         value = candidate.read_text(encoding="utf-8-sig").strip()
     except OSError:
         value = ""
-    return value or "2.1.0-dev.9"
+    return value or "2.1.0-dev.45"
+
+
+def onboarding_state():
+    current = _app_version()
+    path = USER_DATA_DIR / ONBOARDING_NAME
+    previous = ""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            previous = str(payload.get("last_seen_version") or "")
+    except (OSError, ValueError):
+        previous = ""
+    if previous:
+        status = "none" if previous == current else "updated"
+    else:
+        legacy_evidence = any(
+            (USER_DATA_DIR / name).is_file()
+            for name in ("config.json", "usage.json", "pet.json")
+        )
+        status = "updated" if legacy_evidence else "first_install"
+    return {
+        "status": status,
+        "current_version": current,
+        "last_seen_version": previous,
+    }
+
+
+def acknowledge_onboarding(version):
+    current = _app_version()
+    acknowledged = str(version or current).strip() or current
+    if acknowledged != current:
+        acknowledged = current
+    path = USER_DATA_DIR / ONBOARDING_NAME
+    payload = {
+        "last_seen_version": acknowledged,
+        "acknowledged_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    temp = path.with_suffix(".tmp")
+    temp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temp.replace(path)
+    log_event("指引", "用户确认快速使用指引", payload)
+    return onboarding_state()
 
 
 def _write_core_request(directory, name, payload):
@@ -278,6 +326,11 @@ class LegacyCore:
         self.app._ph = ""
         self.app.models = []
         self.app.overrides = {}
+        self.app.out_dir = str(
+            self.app.cfg.get("output_dir")
+            or getattr(self.module, "DEFAULT_OUT_DIR", "")
+            or USER_DATA_DIR / "output"
+        )
         self.app.ui_mode = "workbench"
         self.app.output_mode = "gcode"
         self.app._filament_lock_cache = {}
@@ -420,6 +473,72 @@ class LegacyCore:
             {"input": text, "models": models or [], "result": result},
         )
         return result
+
+    def preview_layout(
+        self,
+        *,
+        mode: str,
+        models: list[dict[str, Any]],
+        settings: dict[str, Any],
+        batch_items: list[dict[str, Any]] | None = None,
+        include_meshes: bool = True,
+        fast_layout: bool = False,
+    ):
+        import layout_preview
+
+        paths = []
+        colors = {}
+        for item in models:
+            path = os.path.abspath(str(item.get("path") or ""))
+            if not os.path.isfile(path):
+                continue
+            paths.append(path)
+            color = str(item.get("color") or "").strip()
+            if color:
+                colors[path] = color
+        hardware = self._selected_hardware(settings)
+        return layout_preview.build_preview(
+            mode=mode,
+            models=paths,
+            colors=colors,
+            machine=hardware["machine"],
+            settings=settings,
+            batch_items=batch_items or [],
+            include_meshes=include_meshes,
+            fast_layout=fast_layout,
+        )
+
+    def preview_layout_candidates(
+        self,
+        *,
+        mode: str,
+        models: list[dict[str, Any]],
+        settings: dict[str, Any],
+        batch_items: list[dict[str, Any]] | None = None,
+    ):
+        import layout_preview
+
+        paths = []
+        colors = {}
+        for item in models:
+            path = os.path.abspath(str(item.get("path") or ""))
+            if not os.path.isfile(path):
+                continue
+            paths.append(path)
+            color = str(item.get("color") or "").strip()
+            if color:
+                colors[path] = color
+        hardware = self._selected_hardware(settings)
+        return layout_preview.build_layout_candidates(
+            mode=mode,
+            models=[
+                {"path": path, "color": colors.get(path, "")}
+                for path in paths
+            ],
+            machine=hardware["machine"],
+            settings=settings,
+            batch_items=batch_items or [],
+        )
 
     def metadata(self):
         events = []
@@ -923,6 +1042,21 @@ class LegacyCore:
         clone = int(settings.get("clone") or 1)
         if clone > 1:
             result["clone"] = clone
+        smooth = str(settings.get("smoothCoefficient") or "").strip()
+        if smooth:
+            try:
+                smooth_value = float(smooth)
+            except ValueError:
+                smooth_value = -1
+            if 0 <= smooth_value <= 100:
+                smooth_text = (
+                    str(int(smooth_value))
+                    if smooth_value.is_integer()
+                    else ("%g" % smooth_value)
+                )
+                result.setdefault("_raw", []).append(
+                    "smooth_coefficient=" + smooth_text
+                )
         return result
 
     def _build_multicolor_command(
@@ -948,6 +1082,14 @@ class LegacyCore:
             settings.get("multicolorStrategy") or "zero_flush")
         if strategy not in ("zero_flush", "fewer_plates", "time_budget"):
             strategy = "zero_flush"
+        printable_requested = bool(
+            self.app.output_mode == "gcode"
+            and strategy == "zero_flush"
+        )
+        native_after_plan = bool(
+            printable_requested
+            and os.environ.get("PRINTFARM_ORCA_NATIVE", "") == "1"
+        )
         request = {
             "source": os.path.abspath(source),
             "out_dir": plan_dir,
@@ -957,9 +1099,11 @@ class LegacyCore:
             "machine": str(self.app.cfg.get("machine") or ""),
             "process": str(self.app.cfg.get("process") or ""),
             "filament": str(self.app.cfg.get("filament") or ""),
-            "emit_printable": bool(
-                self.app.output_mode == "gcode"
-                and strategy == "zero_flush"
+            "emit_printable": (
+                printable_requested and not native_after_plan
+            ),
+            "bind_machine": (
+                printable_requested and not native_after_plan
             ),
         }
         if strategy == "time_budget":
@@ -990,12 +1134,34 @@ class LegacyCore:
             )
 
     def persist_settings(self, output_dir, settings, mode):
+        layout_mode = str(settings.get("layoutMode") or "compact")
+        valid_layout_modes = ("original", "fill", "compact", "support")
+        if layout_mode not in valid_layout_modes:
+            layout_mode = "compact"
+        valid_workspace_modes = ("workbench", "batch", "multicolor", "figurine")
         self.app.out_dir = output_dir
         self.app.cfg["output_dir"] = output_dir
         self.app.cfg["ui_mode"] = mode
         self.app.cfg["output_mode"] = (
             "3mf" if settings.get("outputMode") == "3mf" else "gcode"
         )
+        self.app.cfg["layout_mode"] = layout_mode
+        layout_modes = self.app.cfg.get("layout_modes")
+        if not isinstance(layout_modes, dict):
+            legacy_mode = str(
+                self.app.cfg.get("ui_mode") or "workbench")
+            layout_modes = {
+                (
+                    legacy_mode
+                    if legacy_mode in valid_workspace_modes
+                    else "workbench"
+                ): layout_mode,
+            }
+        else:
+            layout_modes = dict(layout_modes)
+        if mode in valid_workspace_modes:
+            layout_modes[mode] = layout_mode
+        self.app.cfg["layout_modes"] = layout_modes
         self.app.cfg["bed"] = settings.get("bedType", "Textured PEI Plate")
         self.app.cfg["multicolor_max_colors"] = int(settings.get("maxColors") or 4)
         self.app.cfg["multicolor_strategy"] = str(
@@ -1009,8 +1175,39 @@ class LegacyCore:
         self.app.cfg["toolbox"] = {
             "hide_z_seam": bool(settings.get("hideSeam", False)),
             "top_ironing": bool(settings.get("topIroning", False)),
+            "smooth_coefficient": str(
+                settings.get("smoothCoefficient") or ""
+            ),
         }
         self.app._save_config()
+
+    def persist_layout_mode(self, mode, layout_mode):
+        valid_workspace_modes = ("workbench", "batch", "multicolor", "figurine")
+        valid_layout_modes = ("original", "fill", "compact", "support")
+        if mode not in valid_workspace_modes:
+            raise ValueError("未知工作模式")
+        if layout_mode not in valid_layout_modes:
+            raise ValueError("未知摆盘方案")
+        layout_modes = self.app.cfg.get("layout_modes")
+        if not isinstance(layout_modes, dict):
+            legacy_mode = str(self.app.cfg.get("ui_mode") or "workbench")
+            legacy_layout = str(self.app.cfg.get("layout_mode") or "compact")
+            if legacy_layout not in valid_layout_modes:
+                legacy_layout = "compact"
+            layout_modes = {
+                (
+                    legacy_mode
+                    if legacy_mode in valid_workspace_modes
+                    else "workbench"
+                ): legacy_layout,
+            }
+        else:
+            layout_modes = dict(layout_modes)
+        layout_modes[mode] = layout_mode
+        self.app.cfg["layout_modes"] = layout_modes
+        self.app.cfg["layout_mode"] = layout_mode
+        self.app._save_config()
+        return layout_modes
 
 
 @dataclass
@@ -1027,35 +1224,228 @@ class TaskState:
     temp_dir: str = ""
     command_index: int = 0
     command_total: int = 0
+    slice_started_at: float | None = None
     fatal_traceback: bool = False
     result_payload: dict[str, Any] = field(default_factory=dict)
     results: list[dict[str, Any]] = field(default_factory=list)
+    baseline_outputs: dict[str, int] | None = None
+    native_preview_files: dict[int, str] = field(default_factory=dict)
+    native_plate_stats: list[dict[str, Any]] = field(default_factory=list)
+    slice_engine: str = ""
 
 
 class TaskManager:
     def __init__(self):
         self.lock = threading.Lock()
+        self.worker_lock = threading.Lock()
+        self.orca_lock = threading.Lock()
         self.task: TaskState | None = None
+        self.slice_worker_process: subprocess.Popen | None = None
+        self.orca_runtime = None
+        self.orca_open_model = ""
 
     def snapshot(self):
         with self.lock:
             task = self.task
             if task is None:
                 return {"busy": False, "task": None}
+            artifacts = self._artifacts(task)
+            progress = task.progress
+            if (
+                task.status == "running"
+                and task.command_total <= 1
+                and task.slice_started_at is not None
+            ):
+                elapsed = max(0.0, time.time() - task.slice_started_at)
+                estimated = 0.22 + 0.68 * (
+                    1.0 - math.exp(-elapsed / 32.0)
+                )
+                progress = max(progress, min(0.9, estimated))
             return {
                 "busy": task.status == "running",
                 "task": {
                     "id": task.id,
                     "status": task.status,
-                    "progress": task.progress,
+                    "progress": progress,
                     "message": task.message,
                     "logs": task.logs[-160:],
                     "outputDir": task.output_dir,
                     "startedAt": task.started_at,
                     "finishedAt": task.finished_at,
                     "results": task.results,
+                    "nativePlateStats": task.native_plate_stats,
+                    "artifacts": artifacts,
+                    "sliceEngine": task.slice_engine,
                 },
             }
+
+    @staticmethod
+    def _output_key(path: Path) -> str:
+        return os.path.normcase(str(path.resolve()))
+
+    @classmethod
+    def _snapshot_outputs(cls, output_dir: str) -> dict[str, int] | None:
+        if not output_dir:
+            return None
+        root = Path(output_dir)
+        if not root.is_dir():
+            return {}
+        snapshot = {}
+        try:
+            for path in root.rglob("*.3mf"):
+                if path.is_file():
+                    snapshot[cls._output_key(path)] = path.stat().st_mtime_ns
+        except OSError:
+            return None
+        return snapshot
+
+    @classmethod
+    def _is_new_output(cls, task, path: Path) -> bool:
+        try:
+            modified = path.stat().st_mtime_ns
+        except OSError:
+            return False
+        if task.baseline_outputs is not None:
+            baseline = task.baseline_outputs.get(cls._output_key(path))
+            return baseline is None or modified > baseline
+        return path.stat().st_mtime >= task.started_at - 2.0
+
+    @staticmethod
+    def _artifact_paths(task, kind):
+        if task.status != "done" or not task.output_dir:
+            return []
+        output_dir = Path(task.output_dir)
+        if not output_dir.is_dir():
+            return []
+        candidates = []
+        try:
+            for path in output_dir.rglob("*.3mf"):
+                if not path.is_file():
+                    continue
+                if not TaskManager._is_new_output(task, path):
+                    continue
+                candidates.append(path)
+        except OSError:
+            return []
+        paths = [
+            path for path in candidates
+            if (
+                path.name.lower().endswith(".gcode.3mf")
+                if kind == "gcode"
+                else not path.name.lower().endswith(".gcode.3mf")
+            )
+        ]
+        return sorted(
+            paths,
+            key=lambda item: (item.stat().st_mtime, item.name),
+            reverse=True,
+        )
+
+    @classmethod
+    def _artifacts(cls, task):
+        result = {}
+        for kind in ("gcode", "editable"):
+            paths = cls._artifact_paths(task, kind)
+            if not paths:
+                continue
+            path = paths[0]
+            result[kind] = {
+                "name": path.name,
+                "size": path.stat().st_size,
+                "files": [
+                    {
+                        "name": item.name,
+                        "size": item.stat().st_size,
+                    }
+                    for item in paths
+                ],
+            }
+        return result
+
+    def artifact_path(self, task_id, kind):
+        with self.lock:
+            task = self.task
+            if (
+                task is None
+                or task.id != str(task_id or "")
+                or task.status != "done"
+                or not task.output_dir
+            ):
+                return None
+        return next(iter(self._artifact_paths(task, kind)), None)
+
+    def artifact_bundle(self, task_id, kind):
+        with self.lock:
+            task = self.task
+            if (
+                task is None
+                or task.id != str(task_id or "")
+                or task.status != "done"
+                or not task.output_dir
+            ):
+                return None
+        paths = self._artifact_paths(task, kind)
+        if not paths:
+            return None
+        label = "可编辑工程" if kind == "editable" else "打印文件"
+        bundle = Path(task.output_dir) / f"打印农场_全部{label}.zip"
+        try:
+            newest = max(path.stat().st_mtime_ns for path in paths)
+            if not bundle.is_file() or bundle.stat().st_mtime_ns < newest:
+                temporary = bundle.with_suffix(".zip.tmp")
+                with zipfile.ZipFile(
+                    temporary,
+                    "w",
+                    compression=zipfile.ZIP_DEFLATED,
+                    compresslevel=3,
+                ) as archive:
+                    used = set()
+                    for index, path in enumerate(paths, start=1):
+                        name = path.name
+                        if name in used:
+                            name = f"{path.stem}_{index}{path.suffix}"
+                        used.add(name)
+                        archive.write(path, arcname=name)
+                os.replace(temporary, bundle)
+            return bundle
+        except OSError:
+            return None
+
+    def gcode_bytes(self, task_id, plate: int = 1):
+        artifact = self.artifact_path(task_id, "gcode")
+        if artifact is None:
+            return None
+        try:
+            with zipfile.ZipFile(artifact) as archive:
+                names = [
+                    name for name in archive.namelist()
+                    if re.fullmatch(r"Metadata/plate_\d+\.gcode", name)
+                ]
+                if not names:
+                    return None
+                preferred = f"Metadata/plate_{max(1, int(plate))}.gcode"
+                name = preferred if preferred in names else sorted(names)[0]
+                return archive.read(name)
+        except (OSError, ValueError, zipfile.BadZipFile):
+            return None
+
+    def toolpath_preview(self, task_id, plate: int = 1, layer: int = -1):
+        artifact = self.artifact_path(task_id, "gcode")
+        if artifact is None:
+            return None
+        import toolpath_preview
+
+        return toolpath_preview.build_toolpath_preview(
+            Path(artifact), plate, layer)
+
+    def toolpath_buffer(self, task_id, plate: int = 1):
+        artifact = self.artifact_path(task_id, "gcode")
+        if artifact is None:
+            return None
+        import toolpath_preview
+
+        return toolpath_preview.build_toolpath_buffer(
+            Path(artifact), plate)
 
     def start(self, spec):
         if spec.get("requiresCore"):
@@ -1067,6 +1457,8 @@ class TaskManager:
                 id=uuid.uuid4().hex,
                 output_dir=spec.get("outputDir", ""),
                 temp_dir=spec.get("tempDir", ""),
+                baseline_outputs=self._snapshot_outputs(
+                    spec.get("outputDir", "")),
             )
             self.task = task
         log_event(
@@ -1080,6 +1472,787 @@ class TaskManager:
         )
         threading.Thread(target=self._run, args=(task, spec), daemon=True).start()
         return task.id
+
+    @staticmethod
+    def _slice_worker_arguments(command):
+        if not command:
+            return None
+        if "--slice-job" in command:
+            index = command.index("--slice-job")
+            return [str(value) for value in command[index + 1:]]
+        for index, value in enumerate(command):
+            if os.path.basename(str(value)).lower() == "slice_bambu.py":
+                return [str(item) for item in command[index + 1:]]
+        return None
+
+    @staticmethod
+    def _slice_worker_command():
+        if FROZEN:
+            return [sys.executable, "--slice-worker-server"]
+        return [sys.executable, str(ROOT / "slice_worker.py")]
+
+    def _ensure_slice_worker(self, env, cwd):
+        with self.worker_lock:
+            process = self.slice_worker_process
+            if process is not None and process.poll() is None:
+                return process
+            self._stop_slice_worker()
+            flags = 0x08000000 if os.name == "nt" else 0
+            process = subprocess.Popen(
+                self._slice_worker_command(),
+                cwd=cwd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=flags,
+                env=env,
+            )
+            self.slice_worker_process = process
+            log_event(
+                "切片",
+                "启动常驻切片工作进程",
+                {"pid": process.pid, "command": self._slice_worker_command()},
+            )
+            return process
+
+    def warm_slice_worker(self):
+        def warm():
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            try:
+                self._ensure_slice_worker(env, str(LEGACY_DIR))
+            except Exception:
+                log_exception("切片", "预热常驻切片工作进程失败")
+
+        threading.Thread(target=warm, daemon=True).start()
+
+    def _get_orca_runtime(self):
+        with self.orca_lock:
+            if self.orca_runtime is not None:
+                return self.orca_runtime
+            import orca_mcp
+
+            executable = (
+                orca_mcp.find_executable(APP_DIR)
+                or orca_mcp.find_executable(ROOT.parent)
+            )
+            if executable is None:
+                raise RuntimeError("找不到 Orca 原生切片运行时")
+            data_dir = Path(
+                os.environ.get("PRINTFARM_ORCA_DATA_DIR")
+                or USER_DATA_DIR / "orca-engine"
+            )
+            port = int(os.environ.get("PRINTFARM_ORCA_PORT") or "13620")
+            runtime = orca_mcp.OrcaRuntime(
+                executable,
+                data_dir,
+                port=port,
+            )
+            runtime.ensure_started()
+            self.orca_runtime = runtime
+            log_event(
+                "切片",
+                "Orca 原生切片引擎已就绪",
+                {
+                    "exe": str(executable),
+                    "dataDir": str(data_dir),
+                    "port": port,
+                },
+            )
+            return runtime
+
+    @staticmethod
+    def _call_orca_with_retry(
+        runtime,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        timeout: int = 300,
+        attempts: int = 12,
+    ):
+        """Retry Orca's transient UI-thread busy replies safely."""
+        for attempt in range(max(1, attempts)):
+            try:
+                return runtime.call_tool(
+                    name,
+                    arguments or {},
+                    timeout=timeout,
+                )
+            except RuntimeError as exc:
+                message = str(exc).lower()
+                transient = (
+                    "ui thread is busy" in message
+                    or "did not run the call" in message
+                    or "is still running" in message
+                )
+                if not transient or attempt + 1 >= attempts:
+                    raise
+                time.sleep(min(6.0, 2.0 + attempt))
+
+    def warm_orca_engine(self):
+        def warm():
+            try:
+                self._get_orca_runtime()
+            except Exception:
+                log_exception("切片", "预热 Orca 原生切片引擎失败")
+
+        threading.Thread(target=warm, daemon=True).start()
+
+    @staticmethod
+    def _prepare_orca_clone_model(
+        model: Path,
+        count: int,
+        machine: str,
+    ) -> Path:
+        import layout_preview
+        import slice_bambu
+        import unpack_3mf
+
+        plate = slice_bambu.machine_plate_size(
+            machine,
+            CORE.app._profiles_root(),
+        ) or (256.0, 256.0)
+        stat = model.stat()
+        key = hashlib.sha256(
+            (
+                "%s\0%s\0%s\0%s\0%s"
+                % (
+                    model.resolve(),
+                    stat.st_mtime_ns,
+                    count,
+                    plate[0],
+                    plate[1],
+                )
+            ).encode("utf-8")
+        ).hexdigest()
+        cache_dir = USER_DATA_DIR / "cache" / "orca-clones-v4"
+        target = cache_dir / (key + ".3mf")
+        if target.is_file():
+            return target
+        rows = unpack_3mf.inspect_build_items(
+            str(model),
+            bounds_only=True,
+        )
+        if len(rows) != 1:
+            raise RuntimeError("Orca 原生克隆当前只支持单对象 3MF")
+        plan = layout_preview.fill_plan(
+            model=str(model),
+            count=count,
+            machine=machine,
+            plate=plate,
+        )
+        placements = [
+            (
+                float(item[0]),
+                float(item[1]),
+                int(item[2]),
+            )
+            for item in plan.get("placements") or []
+        ]
+        if len(placements) < count:
+            raise RuntimeError(
+                "受保护组件返回的摆满实例不足：需要 %d 件，实际 %d 件"
+                % (count, len(placements))
+            )
+        world_vertices = plan.get("world_vertices")
+        if not world_vertices:
+            raise RuntimeError("受保护组件没有返回摆满实例的网格数据")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        temp = target.with_suffix(".tmp.3mf")
+        unpack_3mf.clone_build_item_instances(
+            str(model),
+            str(temp),
+            placements,
+            world_vertices=world_vertices,
+        )
+        os.replace(temp, target)
+        return target
+
+    @staticmethod
+    def _orca_instance_inventory(runtime) -> list[tuple[int, int, float, float]]:
+        state = runtime.call_tool("object_list", timeout=120)
+        entries: dict[int, dict[str, Any]] = {}
+        for plate in state.get("plates") or []:
+            for item in plate.get("objects") or []:
+                if isinstance(item, dict) and int(item.get("index", -1)) >= 0:
+                    entries[int(item["index"])] = item
+        instances = []
+        for object_index in sorted(entries):
+            item = entries[object_index]
+            size = item.get("size") or [20.0, 20.0, 10.0]
+            instance_ids = item.get("instance_ids") or []
+            count = len(instance_ids)
+            if count <= 0:
+                count = max(1, int(item.get("instances") or 1))
+            for instance_index in range(count):
+                instances.append((
+                    object_index,
+                    instance_index,
+                    max(0.01, float(size[0])),
+                    max(0.01, float(size[1])),
+                ))
+        return instances
+
+    def _distribute_orca_instances(
+        self,
+        runtime,
+        task,
+        *,
+        off_plate,
+        spacing: float,
+        multi_material: bool = False,
+    ):
+        """Place every instance across as many Orca plates as BLF needs."""
+        import pack
+
+        plate_state = runtime.call_tool("plate_list", {"limit": 500})
+        plate_rows = plate_state.get("items") or []
+        if not plate_rows:
+            raise RuntimeError("Orca 没有可用盘面")
+        size = plate_rows[0].get("size") or [256.0, 256.0]
+        bed_width = max(20.0, float(size[0]))
+        bed_depth = max(20.0, float(size[1]))
+        margin = 12.0
+        inventory = self._orca_instance_inventory(runtime)
+        if not inventory:
+            raise RuntimeError("Orca 没有可分配的实例")
+        packed = pack.pack_rects_blf(
+            [(width, depth) for _object, _instance, width, depth in inventory],
+            plate=(
+                max(20.0, bed_width - margin * 2.0),
+                max(20.0, bed_depth - margin * 2.0),
+            ),
+            gap=max(0.1, float(spacing or 3.0)),
+            rotate=True,
+            center=True,
+        )
+        if not packed or any(result.get("oversize") for result in packed):
+            raise RuntimeError("模型超过打印板，无法自动分配多盘")
+
+        current_count = len(plate_rows)
+        while current_count < len(packed):
+            runtime.call_tool("plate_add", {}, timeout=120)
+            current_count += 1
+
+        for plate_index, result in enumerate(packed):
+            for item_index, x, y, rotation in result.get("items") or []:
+                object_index, instance_index, _width, _depth = inventory[
+                    int(item_index)]
+                runtime.call_tool(
+                    "object_transform",
+                    {
+                        "object": object_index,
+                        "instance": instance_index,
+                        "plate": plate_index,
+                        "position": [
+                            round(float(x) + margin, 4),
+                            round(float(y) + margin, 4),
+                            0,
+                        ],
+                        "rotate": [
+                            0,
+                            0,
+                            90 if rotation else 0,
+                        ],
+                        "mode": "absolute",
+                        "drop_to_bed": True,
+                    },
+                    timeout=180,
+                )
+        with self.lock:
+            task.logs.append(
+                "ORCA|跨盘分配：%d 个实例 → %d 盘"
+                % (len(inventory), len(packed))
+            )
+        return native_layout.arrange_all(
+            runtime,
+            spacing=float(spacing or 3.0),
+            multi_material=bool(multi_material),
+            timeout_s=900,
+        )
+
+    @staticmethod
+    def _set_orca_stage(task, message: str, stage_progress: float):
+        """Keep batch progress monotonic while exposing the current file."""
+        if task.command_total > 1 and task.command_index > 0:
+            completed = max(0, task.command_index - 1)
+            overall = (completed + max(0.0, min(1.0, stage_progress))) / (
+                task.command_total
+            )
+            task.progress = max(task.progress, overall)
+            task.message = (
+                f"正在处理 {task.command_index}/{task.command_total} · {message}"
+            )
+            return
+        task.progress = max(task.progress, stage_progress)
+        task.message = message
+
+    def _run_orca_task(self, task, request):
+        if bool(request.get("directExactExport")):
+            models = [
+                Path(str(path)).resolve()
+                for path in request.get("models") or []
+                if str(path).strip()
+            ]
+            if len(models) != 1 or not models[0].is_file():
+                raise RuntimeError("真实轮廓工程缺少可导出的 3MF")
+            output = Path(str(request["output"])).resolve()
+            output.parent.mkdir(parents=True, exist_ok=True)
+            temporary = output.with_suffix(output.suffix + ".tmp")
+            shutil.copy2(models[0], temporary)
+            os.replace(temporary, output)
+            with self.lock:
+                task.slice_engine = "silhouette"
+                task.logs.append(
+                    "轮廓摆盘：直接导出真实交错实例，跳过 Orca 二次排盘"
+                )
+                task.logs.append("轮廓工程：" + output.name)
+            return 0
+        runtime = self._get_orca_runtime()
+        model_glob = str(request.get("modelGlob") or "").strip()
+        if model_glob:
+            pattern = Path(model_glob)
+            matches = sorted(
+                pattern.parent.glob(pattern.name),
+                key=lambda path: path.stat().st_mtime,
+            )
+            if not matches:
+                raise RuntimeError("Orca 排盘没有生成可切片工程")
+            models = [matches[-1].resolve()]
+        else:
+            models = [
+                Path(str(path)).resolve()
+                for path in request.get("models") or []
+                if str(path).strip()
+            ]
+        if not models:
+            raise RuntimeError("Orca 原生切片没有模型")
+        output = Path(str(request["output"])).resolve()
+        values = dict(request.get("values") or {})
+        output_format = str(request.get("outputFormat") or "gcode")
+        clone_count = max(1, int(request.get("clone") or 1))
+        quantities = [
+            max(1, int(value))
+            for value in request.get("quantities") or []
+        ]
+        machine = str(request.get("machine") or "")
+        material = str(request.get("material") or "PLA")
+        layer_height = str(request.get("layerHeight") or "")
+        preserve_project = bool(request.get("preserveProject"))
+        expected_plate_count = 0
+        if preserve_project and len(models) == 1 and (
+            models[0].suffix.lower() == ".3mf"
+        ):
+            try:
+                import unpack_3mf
+
+                expected_plate_count = int(unpack_3mf.count_plates(
+                    str(models[0])))
+            except Exception:
+                expected_plate_count = 0
+        profile = runtime.configure_printer(
+            machine,
+            material,
+            layer_height,
+        )
+        with self.lock:
+            task.logs.append(
+                "ORCA|打印机："
+                + str(profile.get("printer") or machine)
+                + (
+                    "；耗材：" + str(profile.get("filament"))
+                    if profile.get("filament") else ""
+                )
+            )
+        model_key = "|".join(
+            os.path.normcase(str(model))
+            + "@"
+            + str(model.stat().st_mtime_ns)
+            for model in models
+        )
+        model_key += "|project" if preserve_project else "|import"
+        same_project = self.orca_open_model == model_key
+        if not same_project:
+            with self.lock:
+                self._set_orca_stage(
+                    task,
+                    "Orca 原生引擎正在打开工程",
+                    0.12,
+                )
+                task.logs.append(
+                    "ORCA|打开工程：" + "、".join(
+                        model.name for model in models[:4])
+                )
+            if preserve_project and len(models) == 1 and (
+                models[0].suffix.lower() == ".3mf"
+            ):
+                self._call_orca_with_retry(
+                    runtime,
+                    "project_open",
+                    {
+                        "path": str(models[0]),
+                        "silent": True,
+                        "discard_changes": True,
+                    },
+                    timeout=300,
+                )
+            else:
+                self._call_orca_with_retry(
+                    runtime,
+                    "project_new",
+                    {
+                        "discard_changes": True,
+                        "preset_changes": "keep",
+                    },
+                    timeout=300,
+                )
+                self._call_orca_with_retry(
+                    runtime,
+                    "project_import",
+                    {
+                        "paths": [str(model) for model in models],
+                        "silent": True,
+                    },
+                    timeout=300,
+                )
+            self.orca_open_model = model_key
+        else:
+            with self.lock:
+                task.logs.append(
+                    "ORCA|复用已打开工程：" + "、".join(
+                        model.name for model in models[:4])
+                )
+
+        project_plate_rows = native_layout.validate_plate_count(
+            runtime,
+            expected_plate_count,
+            source=models[0].name,
+        )
+        project_plate_count = max(1, len(project_plate_rows))
+        if project_plate_count > 1:
+            with self.lock:
+                task.logs.append(
+                    "ORCA|保留多盘工程：%d 盘" % project_plate_count
+                )
+
+        bed_type = str(request.get("bedType") or "").strip()
+        if bed_type:
+            try:
+                runtime.call_tool(
+                    "project_set_settings",
+                    {"curr_bed_type": bed_type},
+                    timeout=60,
+                )
+            except Exception:
+                log_exception("切片", "Orca 板面类型设置失败")
+        if values:
+            with self.lock:
+                self._set_orca_stage(
+                    task,
+                    "Orca 正在应用切片参数",
+                    0.2,
+                )
+            runtime.call_tool(
+                "settings_set",
+                {
+                    "type": "process",
+                    "values": values,
+                },
+                timeout=300,
+            )
+
+        object_state = runtime.call_tool("object_list", timeout=120)
+        objects_by_index = {}
+        for plate in object_state.get("plates") or []:
+            for item in plate.get("objects") or []:
+                if not isinstance(item, dict):
+                    continue
+                index = int(item.get("index", -1))
+                if index >= 0:
+                    objects_by_index[index] = item
+        object_indices = sorted(objects_by_index)
+        if not object_indices:
+            raise RuntimeError("Orca 导入后没有可摆放对象")
+
+        wanted_counts = quantities
+        if wanted_counts and len(wanted_counts) == len(models):
+            if len(object_indices) != len(models):
+                # A multi-part 3MF is one import but several Orca objects.
+                # Its original object grouping is more important than applying
+                # a quantity from the batch table to individual parts.
+                wanted_counts = []
+        if wanted_counts:
+            for index, count in zip(object_indices, wanted_counts):
+                runtime.call_tool(
+                    "object_set_instances",
+                    {
+                        "object": index,
+                        "count": count,
+                        "silent": True,
+                    },
+                    timeout=120,
+                )
+        elif clone_count > 1:
+            for index in object_indices:
+                runtime.call_tool(
+                    "object_set_instances",
+                    {
+                        "object": index,
+                        "count": clone_count,
+                        "silent": True,
+                    },
+                    timeout=180,
+                )
+
+        if bool(request.get("orientation", True)):
+            try:
+                runtime.call_tool("object_auto_orient", {}, timeout=600)
+            except Exception:
+                log_exception("切片", "Orca 自动定向失败，继续使用当前方向")
+        arranged = None
+        if bool(request.get("autoArrange", True)):
+            multi_material = bool(request.get("multiMaterial"))
+            arranged = native_layout.arrange_all(
+                runtime,
+                spacing=float(request.get("spacing") or 3),
+                multi_material=multi_material,
+                timeout_s=600,
+            )
+            off_plate = arranged.get("off_plate") if isinstance(
+                arranged, dict) else None
+            if off_plate:
+                arranged = self._distribute_orca_instances(
+                    runtime,
+                    task,
+                    off_plate=off_plate,
+                    spacing=float(request.get("spacing") or 3),
+                    multi_material=multi_material,
+                )
+                off_plate = (
+                    arranged.get("off_plate")
+                    if isinstance(arranged, dict) else None
+                )
+            if off_plate:
+                raise RuntimeError(
+                    "Orca 多盘自动分配后仍有 %d 个实例无法放入盘面"
+                    % len(off_plate)
+                )
+        plate_count = int(
+            arranged.get("plates")
+            if isinstance(arranged, dict)
+            else project_plate_count
+        )
+        if plate_count <= 1:
+            centered = runtime.call_tool(
+                "object_center",
+                {"objects": object_indices},
+            )
+            with self.lock:
+                task.logs.append(
+                    "ORCA|摆盘已居中："
+                    + json.dumps(centered, ensure_ascii=False)[:200]
+                )
+        else:
+            with self.lock:
+                task.logs.append(
+                    "ORCA|多盘摆盘完成：%d 盘" % plate_count
+                )
+
+        if output_format == "3mf":
+            with self.lock:
+                self._set_orca_stage(
+                    task,
+                    "Orca 正在导出可编辑 3MF",
+                    0.75,
+                )
+            output.parent.mkdir(parents=True, exist_ok=True)
+            exported = runtime.call_tool(
+                "project_export",
+                {
+                    "format": "3mf",
+                    "path": str(output),
+                    "overwrite": True,
+                    "silent": True,
+                },
+                timeout=600,
+            )
+            if not output.is_file():
+                raise RuntimeError(
+                    "Orca 没有生成可编辑 3MF："
+                    + json.dumps(exported, ensure_ascii=False)[:200]
+                )
+            with self.lock:
+                task.logs.append("ORCA|可编辑工程：" + output.name)
+            return 0
+
+        with self.lock:
+            self._set_orca_stage(
+                task,
+                "Orca 正在切片",
+                0.3,
+            )
+            task.slice_started_at = time.time()
+            task.logs.append("ORCA|开始切片")
+        sliced = native_layout.slice_all(runtime)
+        plates = sliced.get("plates") if isinstance(sliced, dict) else []
+        stats_rows = native_layout.plate_rows(runtime)
+        with self.lock:
+            task.native_plate_stats = native_layout.collect_plate_stats(
+                runtime, stats_rows)
+        with self.lock:
+            self._set_orca_stage(
+                task,
+                "Orca 正在导出打印文件",
+                0.92,
+            )
+            task.logs.append("ORCA|切片完成，正在导出")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        exported = native_layout.export_sliced_all(runtime, str(output))
+        if not output.is_file():
+            raise RuntimeError(
+                "Orca 没有生成打印文件："
+                + json.dumps(exported, ensure_ascii=False)[:200]
+            )
+        with self.lock:
+            task.logs.append("ORCA|输出：" + output.name)
+
+        # Save Orca's own Preview geometry for every sliced plate.  The UI's
+        # compact GPU renderer still gets its layer data from Orca's G-code,
+        # while this artifact gives the exact native preview mesh for parity
+        # checks and future direct rendering without a second slicer.
+        plate_indices = [
+            int(item.get("index", 0))
+            for item in plates
+            if isinstance(item, dict)
+        ] or list(range(max(1, len(plates))))
+        cache_root = (
+            USER_DATA_DIR / "cache" / "orca-native-preview" / task.id
+        )
+        try:
+            if len(set(plate_indices)) > 1:
+                # Exporting every OBJ prism is much larger and slower than the
+                # compact G-code buffer used by the interactive viewer.  Keep
+                # multi-plate previews on Orca's sliced G-code and only write
+                # the exact native mesh for a single plate.
+                with self.lock:
+                    task.logs.append(
+                        "ORCA|多盘预览使用 Orca 原生切片刀路"
+                    )
+                return 0
+            cache_root.mkdir(parents=True, exist_ok=True)
+            for plate_index in sorted(set(plate_indices)):
+                runtime.call_tool(
+                    "plate_select",
+                    {"plate": plate_index},
+                    timeout=60,
+                )
+                native_path = cache_root / (
+                    "plate_%d.obj" % (plate_index + 1)
+                )
+                runtime.call_tool(
+                    "project_export",
+                    {
+                        "format": "toolpaths_obj",
+                        "path": str(native_path),
+                        "overwrite": True,
+                        "silent": True,
+                    },
+                    timeout=900,
+                )
+                if native_path.is_file():
+                    with self.lock:
+                        task.native_preview_files[plate_index + 1] = str(
+                            native_path)
+            with self.lock:
+                task.logs.append(
+                    "ORCA|原生预览已生成：%d 盘"
+                    % len(task.native_preview_files)
+                )
+        except Exception:
+            log_exception("预览", "Orca 原生预览导出失败")
+        return 0
+
+    def _run_slice_worker(self, task, command, env, cwd):
+        arguments = self._slice_worker_arguments(command)
+        if arguments is None:
+            raise RuntimeError("无法解析常驻切片任务")
+        for attempt in range(2):
+            worker = self._ensure_slice_worker(env, cwd)
+            if worker.stdin is None or worker.stdout is None:
+                raise RuntimeError("常驻切片工作进程管道不可用")
+            with self.lock:
+                task.process = worker
+            worker.stdin.write(json.dumps(
+                {"type": "slice", "argv": arguments},
+                ensure_ascii=False,
+            ) + "\n")
+            worker.stdin.flush()
+            while True:
+                raw = worker.stdout.readline()
+                if raw == "":
+                    code = worker.poll()
+                    if code is None:
+                        try:
+                            code = worker.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            code = 1
+                    with self.lock:
+                        if task.status == "cancelled":
+                            return 1
+                    if attempt == 0:
+                        break
+                    return int(code or 1)
+                try:
+                    message = json.loads(raw)
+                except ValueError:
+                    line = raw.rstrip()
+                    if line:
+                        self._handle_line(task, line)
+                    continue
+                if message.get("type") == "line":
+                    line = str(message.get("line") or "").rstrip()
+                    if line:
+                        self._handle_line(task, line)
+                    continue
+                if message.get("type") == "done":
+                    with self.lock:
+                        task.process = None
+                    code = int(message.get("code") or 0)
+                    log_event(
+                        "切片",
+                        "常驻切片任务结束",
+                        {"pid": worker.pid, "exitCode": code},
+                    )
+                    return code
+        return 1
+
+    def _stop_slice_worker(self):
+        process = self.slice_worker_process
+        self.slice_worker_process = None
+        if process is None or process.poll() is not None:
+            return
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    capture_output=True,
+                    creationflags=0x08000000,
+                    check=False,
+                )
+            else:
+                process.terminate()
+        except OSError:
+            pass
+
+    def shutdown(self):
+        self._stop_slice_worker()
+        if self.orca_runtime is not None:
+            self.orca_runtime.close()
+            self.orca_runtime = None
 
     def _run(self, task, spec):
         env = os.environ.copy()
@@ -1100,32 +2273,71 @@ class TaskManager:
                             f"正在切片 {command_index}/{len(commands)}"
                         )
                 process_cwd = _resolve_process_cwd(spec.get("cwd"))
-                process = subprocess.Popen(
-                    command,
-                    cwd=process_cwd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    creationflags=flags,
-                    env=env,
+                native_requests = list(spec.get("orcaRequests") or [])
+                orca_request = (
+                    native_requests[command_index - 1]
+                    if command_index <= len(native_requests)
+                    else spec.get("orcaRequest")
                 )
-                with self.lock:
-                    task.process = process
-                assert process.stdout is not None
-                for raw in process.stdout:
-                    line = raw.rstrip()
-                    if not line:
-                        continue
-                    self._handle_line(task, line)
-                code = process.wait()
-                log_event(
-                    "进程",
-                    "切片子进程结束",
-                    {"pid": process.pid, "exitCode": code},
-                )
+                used_orca = False
+                if isinstance(orca_request, dict):
+                    try:
+                        code = self._run_orca_task(task, orca_request)
+                        used_orca = True
+                        with self.lock:
+                            task.slice_engine = "orca"
+                    except Exception as exc:
+                        if bool(orca_request.get("strictNative")):
+                            with self.lock:
+                                task.logs.append(
+                                    "Orca 原生多盘切片未通过："
+                                    + str(exc)[:500]
+                                )
+                            raise
+                        log_exception("切片", "Orca 原生切片失败，回退 Bambu CLI")
+                        with self.lock:
+                            task.slice_engine = "bambu"
+                            task.logs.append(
+                                "Orca 原生切片不可用，已回退 Bambu CLI："
+                                + str(exc)[:180]
+                            )
+                            task.progress = 0.0
+                            task.slice_started_at = None
+                worker_args = self._slice_worker_arguments(command)
+                if used_orca:
+                    pass
+                elif worker_args is not None:
+                    code = self._run_slice_worker(
+                        task, command, env, process_cwd)
+                else:
+                    process = subprocess.Popen(
+                        command,
+                        cwd=process_cwd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        creationflags=flags,
+                        env=env,
+                    )
+                    with self.lock:
+                        task.process = process
+                    assert process.stdout is not None
+                    for raw in process.stdout:
+                        line = raw.rstrip()
+                        if not line:
+                            continue
+                        self._handle_line(task, line)
+                    code = process.wait()
+                    with self.lock:
+                        task.process = None
+                    log_event(
+                        "进程",
+                        "切片子进程结束",
+                        {"pid": process.pid, "exitCode": code},
+                    )
                 if code:
                     break
                 if task.result_payload:
@@ -1153,9 +2365,36 @@ class TaskManager:
                     with self.lock:
                         task.results.append(payload)
                         task.result_payload = {}
+                after_requests = list(spec.get("orcaAfter") or [])
+                if command_index <= len(after_requests):
+                    after_request = after_requests[command_index - 1]
+                    if isinstance(after_request, dict):
+                        try:
+                            code = self._run_orca_task(
+                                task, after_request)
+                            with self.lock:
+                                task.slice_engine = "orca"
+                        except Exception as exc:
+                            log_exception(
+                                "切片",
+                                "Orca 原生排盘后切片失败",
+                            )
+                            with self.lock:
+                                task.logs.append(
+                                    "Orca 原生排盘后切片失败："
+                                    + str(exc)[:180]
+                                )
+                            code = 1
+                        if code:
+                            break
                 if len(commands) > 1:
                     with self.lock:
                         task.progress = command_index / len(commands)
+            if code == 0:
+                with self.lock:
+                    task.message = "正在生成可编辑工程"
+                    task.progress = max(task.progress, 0.97)
+                self._write_editable_result(task)
             with self.lock:
                 task.finished_at = time.time()
                 if task.status == "cancelled":
@@ -1191,6 +2430,90 @@ class TaskManager:
             if task.temp_dir:
                 shutil.rmtree(task.temp_dir, ignore_errors=True)
 
+    @staticmethod
+    def _editable_cache_path(source: Path) -> Path:
+        digest = hashlib.sha256()
+        with source.open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        root = USER_DATA_DIR / "cache" / "editable-results-v1"
+        root.mkdir(parents=True, exist_ok=True)
+        return root / (digest.hexdigest() + ".3mf")
+
+    @staticmethod
+    def _write_editable_result(task):
+        """Derive an editable 3MF from a completed slice without reslicing."""
+        if not task.output_dir:
+            return ""
+        output_dir = Path(task.output_dir)
+        try:
+            candidates = [
+                path
+                for path in output_dir.rglob("*.gcode.3mf")
+                if path.is_file()
+                and path.stat().st_mtime >= task.started_at - 2.0
+            ]
+        except OSError:
+            return ""
+        if not candidates:
+            return ""
+        source = max(candidates, key=lambda item: item.stat().st_mtime)
+        target = source.with_name(
+            source.name[:-len(".gcode.3mf")] + "_通用.3mf"
+        )
+        temp = target.with_suffix(target.suffix + ".tmp")
+        try:
+            cache_target = TaskManager._editable_cache_path(source)
+            if cache_target.is_file():
+                shutil.copy2(cache_target, temp)
+                temp.replace(target)
+                log_event(
+                    "输出",
+                    "命中可编辑 3MF 缓存",
+                    {"source": str(source), "target": str(target)},
+                )
+                return str(target)
+            with zipfile.ZipFile(source) as source_zip, zipfile.ZipFile(
+                temp,
+                "w",
+                compression=zipfile.ZIP_DEFLATED,
+                compresslevel=1,
+            ) as target_zip:
+                for info in source_zip.infolist():
+                    name = info.filename
+                    if (
+                        (
+                            name.startswith("Metadata/plate_")
+                            and name.endswith((".gcode", ".gcode.md5"))
+                        )
+                        or name == "Metadata/slice_info.config"
+                    ):
+                        continue
+                    target_zip.writestr(info, source_zip.read(name))
+            temp.replace(target)
+            try:
+                cache_temp = cache_target.with_suffix(".tmp")
+                shutil.copy2(target, cache_temp)
+                cache_temp.replace(cache_target)
+            except OSError:
+                pass
+            log_event(
+                "输出",
+                "生成可编辑 3MF",
+                {"source": str(source), "target": str(target)},
+            )
+            return str(target)
+        except (OSError, ValueError, zipfile.BadZipFile):
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+            log_exception("输出", "从切片结果提取可编辑 3MF 失败")
+            return ""
+
     def _handle_line(self, task, line):
         should_stop_fatal = False
         with self.lock:
@@ -1213,8 +2536,14 @@ class TaskManager:
                     task.message = value
             elif line.startswith("BATCH|status|"):
                 task.message = line.split("|", 2)[2]
+                task.progress = max(task.progress, 0.03)
             elif line.startswith("BATCH|log|"):
-                task.message = line.split("|", 2)[2][-120:]
+                message = line.split("|", 2)[2][-120:]
+                task.message = message
+                if "预检通过" in message:
+                    task.progress = max(task.progress, 0.06)
+                elif "轻量" in message or "实例摆盘" in message:
+                    task.progress = max(task.progress, 0.1)
             elif line.startswith("BATCH|done|"):
                 task.message = "正在核对输出文件"
                 task.progress = max(task.progress, 0.98)
@@ -1244,6 +2573,22 @@ class TaskManager:
                     task.message = value
             elif line.startswith("PLAN|status|"):
                 task.message = line.split("|", 2)[2]
+            elif line == "PRESETS":
+                task.progress = max(task.progress, 0.16)
+                task.message = "正在准备 Bambu 工艺预设"
+            elif line.startswith("RUN:"):
+                task.progress = max(task.progress, 0.22)
+                task.slice_started_at = time.time()
+                task.message = "Bambu 正在切片"
+            elif line.startswith("exit code:"):
+                task.progress = max(task.progress, 0.92)
+                task.message = "Bambu 切片已结束，正在核对结果"
+            elif line == "OUTPUT VERIFIED":
+                task.progress = max(task.progress, 0.94)
+                task.message = "切片结果校验通过"
+            elif line.startswith("OUTPUT:"):
+                task.progress = max(task.progress, 0.96)
+                task.message = "正在整理输出文件"
         if should_stop_fatal:
             timer = threading.Timer(
                 3.0, self._stop_after_fatal_traceback, args=(task,)
@@ -1335,6 +2680,9 @@ class TaskManager:
             task.status = "cancelled"
             task.message = "正在停止"
             pid = task.process.pid
+            if task.process is self.slice_worker_process:
+                self.slice_worker_process = None
+            task.process = None
         log_event("任务", "请求取消", {"taskId": task.id, "pid": pid})
         if os.name == "nt":
             subprocess.run(
@@ -1350,9 +2698,184 @@ class TaskManager:
 
 CORE = LegacyCore()
 TASKS = TaskManager()
+
+
+@dataclass
+class LayoutValidationState:
+    id: str
+    task_id: str
+    artifact: str
+    status: str = "running"
+    progress: float = 0.04
+    message: str = "正在准备后台校验"
+    started_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    total_plates: int = 0
+    plates: list[dict[str, Any]] = field(default_factory=list)
+    error: str = ""
+    runtime: Any = None
+
+
+class LayoutValidationManager:
+    """Run an isolated Orca slice check without blocking editable delivery."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state: LayoutValidationState | None = None
+
+    def snapshot(self):
+        with self.lock:
+            state = self.state
+            if state is None:
+                return {"validation": None}
+            return {
+                "validation": {
+                    "id": state.id,
+                    "taskId": state.task_id,
+                    "artifact": os.path.basename(state.artifact),
+                    "status": state.status,
+                    "progress": state.progress,
+                    "message": state.message,
+                    "startedAt": state.started_at,
+                    "finishedAt": state.finished_at,
+                    "totalPlates": state.total_plates,
+                    "plates": state.plates,
+                    "error": state.error,
+                },
+            }
+
+    def start(self, task_id, artifact_path):
+        artifact = Path(str(artifact_path or "")).resolve()
+        if not artifact.is_file():
+            raise ValueError("没有可用于后台校验的可编辑工程")
+        if TASKS.snapshot().get("busy"):
+            raise RuntimeError("正式切片正在进行，暂不启动后台校验")
+        self.cancel()
+        state = LayoutValidationState(
+            id=uuid.uuid4().hex,
+            task_id=str(task_id or ""),
+            artifact=str(artifact),
+        )
+        with self.lock:
+            self.state = state
+        log_event(
+            "校验",
+            "启动后台布局校验",
+            {"validationId": state.id, "artifact": artifact.name},
+        )
+        threading.Thread(
+            target=self._run,
+            args=(state,),
+            daemon=True,
+        ).start()
+        return self.snapshot()
+
+    def cancel(self):
+        with self.lock:
+            state = self.state
+            if state is None or state.status != "running":
+                return False
+            state.status = "cancelled"
+            state.message = "后台校验已取消"
+            state.finished_at = time.time()
+            runtime = state.runtime
+            state.runtime = None
+        if runtime is not None:
+            try:
+                runtime.close()
+            except Exception:  # noqa: BLE001
+                pass
+            with TASKS.orca_lock:
+                if TASKS.orca_runtime is runtime:
+                    TASKS.orca_runtime = None
+            TASKS.orca_open_model = ""
+        log_event("校验", "取消后台布局校验", {})
+        return True
+
+    def _update(self, state, **values):
+        with self.lock:
+            if state.status != "running":
+                return False
+            for key, value in values.items():
+                setattr(state, key, value)
+            return True
+
+    def _run(self, state):
+        try:
+            runtime = TASKS._get_orca_runtime()
+            with self.lock:
+                if state.status != "running":
+                    return
+                state.runtime = runtime
+                state.message = "Orca 正在打开可编辑工程"
+                state.progress = 0.12
+            runtime.call_tool(
+                "project_open",
+                {
+                    "path": state.artifact,
+                    "silent": True,
+                    "discard_changes": True,
+                },
+                timeout=300,
+            )
+            import unpack_3mf
+
+            expected_plates = int(
+                unpack_3mf.count_plates(state.artifact))
+            rows = native_layout.validate_plate_count(
+                runtime,
+                expected_plates,
+                source=os.path.basename(state.artifact),
+            )
+            if not self._update(
+                state,
+                message="Orca 正在校验全部盘",
+                progress=0.28,
+                total_plates=max(1, len(rows)),
+            ):
+                return
+            native_layout.slice_all(runtime)
+            if not self._update(
+                state,
+                message="正在读取每盘真实切片统计",
+                progress=0.88,
+            ):
+                return
+            stats = native_layout.collect_plate_stats(runtime, rows)
+            with self.lock:
+                if state.status != "running":
+                    return
+                state.status = "done"
+                state.progress = 1.0
+                state.message = "Orca 后台校验通过"
+                state.total_plates = max(1, len(stats))
+                state.plates = stats
+                state.finished_at = time.time()
+                state.runtime = None
+            log_event(
+                "校验",
+                "后台布局校验通过",
+                {
+                    "validationId": state.id,
+                    "plates": len(stats),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            with self.lock:
+                if state.status != "running":
+                    return
+                state.status = "error"
+                state.message = "后台校验未通过"
+                state.error = str(exc)[:500]
+                state.finished_at = time.time()
+                state.runtime = None
+            log_exception("校验", "后台布局校验失败：%s" % exc)
+
+
+VALIDATIONS = LayoutValidationManager()
 log_event(
     "启动",
-    "打印农场助手 2.1.0-dev.9 后端初始化完成",
+    "打印农场助手 %s 后端初始化完成" % _app_version(),
     {
         "version": getattr(CORE.module, "VERSION", ""),
         "machines": CORE.app.machine_display,

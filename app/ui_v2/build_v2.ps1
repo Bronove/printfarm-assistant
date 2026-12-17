@@ -95,10 +95,13 @@ if (Test-Path -LiteralPath $legacyEntry) {
 }
 
 $hidden = @(
+    "native_layout",
+    "protected_core_client", "toolpath_preview", "slice_worker",
     "analyze_stl", "clean_stl", "flatten_presets", "slice_bambu",
     "footprint", "pack", "merge_stl", "param_diff", "unpack_3mf",
-    "repair_mesh", "bambu_wiki", "voice_norm", "materials",
+    "repair_mesh", "layout_preview", "bambu_wiki", "voice_norm", "materials",
     "min_support", "merge_3mf", "seam_profile",
+    "lxml", "lxml.etree",
     "native_dialog", "webview.platforms.edgechromium",
     "tkinter.scrolledtext", "tkinter.filedialog", "tkinter.messagebox",
     "tkinter.ttk", "headless_core"
@@ -121,7 +124,7 @@ $args = @(
     "--add-data=$((Join-Path $root 'public_edition.flag'));.",
     "--add-data=$((Join-Path $legacy 'icon.ico'));.",
     "--add-data=$((Join-Path $legacy '说明.txt'));.",
-    "--add-data=$((Join-Path $legacy 'version.txt'));.",
+    "--add-data=$((Join-Path $root 'version.txt'));.",
     "--add-data=$((Join-Path $legacy 'ocr_win.ps1'));.",
     "--add-data=$((Join-Path $legacy 'ocr_corpus_zh.json'));.",
     "--add-data=$((Join-Path $legacy 'bambu_wiki_paths.json'));.",
@@ -136,7 +139,6 @@ foreach ($name in $hidden) {
 $args += @(
     "--exclude-module", "pandas",
     "--exclude-module", "matplotlib",
-    "--exclude-module", "lxml",
     "--exclude-module", "openpyxl",
     "--exclude-module", "IPython",
     "--exclude-module", "jupyter",

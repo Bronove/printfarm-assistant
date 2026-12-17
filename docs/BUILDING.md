@@ -1,8 +1,10 @@
 # 构建说明
 
-公开仓库构建切片工作台、多色排盘入口和批量切片界面。多色规划/检修、
-最省空间、最少支撑和 Bambu 桌面自动化实现由独立编译组件提供，算法源码
-不包含在本仓库。
+公开仓库构建切片工作台、3D 视图、批量切片界面以及受保护组件的调用壳。
+真实轮廓摆满、布局候选、紧凑装箱、多色规划/检修、最省空间、最少支撑和
+Bambu 桌面自动化实现由独立编译组件提供，算法源码不包含在本仓库。
+公开前端使用 `vite build --mode public` 构建；该模式会关闭 AI 参数建议入口，
+并使用不含手办模式的工作区定义。
 
 ## 环境
 
@@ -24,7 +26,9 @@ python -m pip install -r requirements.txt
 ## 测试
 
 ```powershell
+npm run test:core
 npm run test:backend
+npm run test:quality
 npm run test:ui
 npm run build
 .\build_v2.ps1 -NoFrontendBuild
@@ -39,15 +43,21 @@ npm run test:e2e:packaged
 `scripts/extract_headless_core.py` 和 `scripts/assemble_public_repo.ps1`
 重新生成，禁止直接把完整旧界面文件复制到公开仓库。
 
-`app/ui_v2/protected_core.exe` 通过 JSON 子进程协议执行多色规划与切片检修。
-主程序在启动多色任务前校验同目录的 `protected_core.sha256`；组件缺失、被篡改
-或协议版本不兼容时会拒绝执行。公开仓库只保存编译产物和校验清单，不保存
-`protected_core.py` 或其导入的私有算法源码。
+`app/ui_v2/protected_core.exe` 通过版本化 JSON 协议执行布局预览、候选比较、
+真实轮廓摆满实例导出、矩形装箱、多色规划与切片检修。公开壳
+`layout_preview.py` 与 `bambu_cli/pack.py` 只负责校验、转发和解析结果；
+`protected_core_client.py` 复用常驻核心进程，避免每次预览重复启动解包。
+
+主程序会校验同目录的 `protected_core.sha256`，并检查 `printfarm-layout/2`
+协议、核心版本 `2.0.0` 和能力列表。组件缺失、被篡改或不兼容时，对应受保护
+能力会明确失败，不回退到明文算法。公开仓库只保存编译产物、校验清单和传输
+代理，不保存 `protected_core.py`、原始 `layout_preview.py` 搜索实现或原始
+`pack.py` 装箱实现。
 
 ## 构建安装器
 
 ```powershell
-.\build_inno_installer.ps1 -Version 1.6.0-beta.1 -Channel public
+.\build_inno_installer.ps1 -Version 1.7.0-beta.1 -Channel public
 npm run test:installer:inno
 ```
 
@@ -57,7 +67,7 @@ npm run test:installer:inno
 - `config.json`、`usage.json`、日志；
 - API Key、访问令牌或其他凭据；
 - Gmsh 动态库在主程序目录中的副本；
-- 多色私有算法源码、`protected_core.py` 或可还原的核心 PYZ。
+- 摆盘搜索、装箱或多色私有算法源码、`protected_core.py` 或可还原的核心 PYZ。
 
 ## STEP 转换器
 

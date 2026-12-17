@@ -1072,10 +1072,25 @@ class SliceApp:
             return None  # 该机型没有对应耗材预设，不擅自换机型
         return cands[0], fam, fuzzy
 
-def run_slice_job():
-    args = [item for item in sys.argv[1:] if item != "--slice-job"]
+_WARMED_SLICE_MODULE = False
+
+
+def warm_slice_module():
+    global _WARMED_SLICE_MODULE
+    if CLI_DIR not in sys.path:
+        sys.path.insert(0, CLI_DIR)
+    import slice_bambu  # noqa: F401
+    _WARMED_SLICE_MODULE = True
+    return True
+
+
+def run_slice_job(arguments=None):
+    if arguments is None:
+        args = [item for item in sys.argv[1:] if item != "--slice-job"]
+    else:
+        args = [str(item) for item in arguments]
     sys.argv = ["slice_bambu.py"] + args
     if CLI_DIR not in sys.path:
         sys.path.insert(0, CLI_DIR)
     import slice_bambu
-    slice_bambu.main()
+    return slice_bambu.main()

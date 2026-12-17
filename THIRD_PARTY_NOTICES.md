@@ -16,7 +16,7 @@ to STL.
 Gmsh runs in a separate process and is not linked into the PrintFarm Assistant
 desktop process. The converter wrapper is also GPL-2.0-or-later.
 
-## Protected multicolor component
+## Protected planning component
 
 `protected_core.exe` is compiled with Nuitka and includes CPython plus
 open-source numerical and geometry libraries:
@@ -28,8 +28,9 @@ open-source numerical and geometry libraries:
 - trimesh, MIT
 - Pillow, HPND
 
-The multicolor planning implementation itself is proprietary and is not
-covered by those upstream licenses.
+The layout planning, silhouette fill, packing search, multicolor planning and
+validation implementations are proprietary and are not covered by those
+upstream licenses.
 
 ## Other components
 

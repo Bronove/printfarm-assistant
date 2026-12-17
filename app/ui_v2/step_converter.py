@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import os
 import sys
 from pathlib import Path
@@ -65,12 +66,33 @@ class _GmshApi:
         self.occ_synchronize = dll.gmshModelOccSynchronize
         self.occ_synchronize.argtypes = [ctypes.POINTER(ctypes.c_int)]
         self.occ_synchronize.restype = None
+        self.get_entities = dll.gmshModelGetEntities
+        self.get_entities.argtypes = [
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_int)),
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        self.get_entities.restype = None
         self.generate_mesh = dll.gmshModelMeshGenerate
         self.generate_mesh.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
         self.generate_mesh.restype = None
         self.write = dll.gmshWrite
         self.write.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
         self.write.restype = None
+        self.get_bounding_box = dll.gmshModelGetBoundingBox
+        self.get_bounding_box.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        self.get_bounding_box.restype = None
         self.get_last_error = dll.gmshLoggerGetLastError
         self.get_last_error.argtypes = [
             ctypes.POINTER(ctypes.c_char_p),
@@ -128,15 +150,60 @@ def convert(src: str, dst: str, mesh_size: float) -> None:
         raise RuntimeError("Gmsh did not create an STL file")
 
 
+def bounds(src: str) -> list[float]:
+    src = os.path.abspath(src)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"STEP file not found: {src}")
+    gmsh = _GmshApi()
+    code = ctypes.c_int()
+    argv = ctypes.POINTER(ctypes.c_char_p)()
+    gmsh.initialize(0, argv, 0, 0, ctypes.byref(code))
+    gmsh.check(code.value)
+    try:
+        gmsh.set_number(b"General.Terminal", 0.0, ctypes.byref(code))
+        gmsh.check(code.value)
+        gmsh.open(src.encode("utf-8"), ctypes.byref(code))
+        gmsh.check(code.value)
+        gmsh.occ_synchronize(ctypes.byref(code))
+        gmsh.check(code.value)
+        values = [ctypes.c_double() for _ in range(6)]
+        gmsh.get_bounding_box(
+            -1,
+            -1,
+            *[ctypes.byref(value) for value in values],
+            ctypes.byref(code),
+        )
+        gmsh.check(code.value)
+        return [float(value.value) for value in values]
+    finally:
+        gmsh.finalize(ctypes.byref(code))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Convert STEP/STP to binary STL with Gmsh."
     )
     parser.add_argument("source")
-    parser.add_argument("destination")
+    parser.add_argument("destination", nargs="?")
     parser.add_argument("--mesh-size", type=float, default=2.0)
+    parser.add_argument(
+        "--bounds-json",
+        help="Write the model bounds to this JSON file without meshing.",
+    )
     args = parser.parse_args()
     try:
+        if args.bounds_json:
+            result = bounds(args.source)
+            os.makedirs(
+                os.path.dirname(os.path.abspath(args.bounds_json)),
+                exist_ok=True,
+            )
+            with open(args.bounds_json, "w", encoding="utf-8") as handle:
+                json.dump(result, handle)
+                handle.write("\n")
+            return 0
+        if not args.destination:
+            parser.error("destination is required unless --bounds-json is used")
         convert(args.source, args.destination, args.mesh_size)
     except Exception as exc:  # noqa: BLE001
         print(f"STEP conversion failed: {exc}", file=sys.stderr)

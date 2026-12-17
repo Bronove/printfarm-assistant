@@ -350,7 +350,7 @@ export default function ImportPolicyDialog({
                 <span className="import-policy-option__title">
                   <strong>使用我的习惯</strong>
                 </span>
-                <span>改用右侧当前参数，适合你每次都用固定配方。</span>
+                <span>改用左侧当前参数，适合你每次都用固定配方。</span>
               </span>
               <span className="import-policy-option__preview">
                 {settings.layerHeight} mm
@@ -387,7 +387,7 @@ export default function ImportPolicyDialog({
             >
               <div className="import-custom-parameters__heading">
                 <strong>逐项覆盖</strong>
-                <span>勾选后才使用右侧习惯值</span>
+                <span>勾选后才使用左侧习惯值</span>
               </div>
               {customRows.map((row) => (
                 <label className="import-custom-row" key={row.key}>
@@ -417,7 +417,7 @@ export default function ImportPolicyDialog({
                 </label>
               ))}
               <p className="import-custom-parameters__note">
-                “隐藏 Z 缝”和“顶面熨烫”是独立工具箱开关，不受这里影响。
+                “隐藏 Z 缝”“顶面熨烫”和“增强平滑”是独立工具箱开关，不受这里影响。
               </p>
             </section>
           ) : null}

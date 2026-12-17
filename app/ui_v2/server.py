@@ -17,7 +17,7 @@ import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from PIL import Image
 
@@ -32,8 +32,21 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 import ocr  # noqa: E402
-from service import CORE, PUBLIC_EDITION, TASKS, UPLOAD_ROOT  # noqa: E402
+from service import (  # noqa: E402
+    CORE,
+    PUBLIC_EDITION,
+    TASKS,
+    UPLOAD_ROOT,
+    VALIDATIONS,
+)
 from local_log import LOG_DIR, log_event, log_exception, tail  # noqa: E402
+if not PUBLIC_EDITION:
+    from ai_assistant import (  # noqa: E402
+        AIAssistant,
+        AIConfigError,
+        AIProviderError,
+        AIResponseError,
+    )
 
 
 WINDOWS_RESERVED_NAMES = {
@@ -44,6 +57,296 @@ WINDOWS_RESERVED_NAMES = {
 
 MODEL_SUFFIXES = (".stl", ".3mf", ".step", ".stp")
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
+ORCA_NATIVE_ENV = "PRINTFARM_ORCA_NATIVE"
+ORCA_PROCESS_KEYS = {
+    "layer_height",
+    "sparse_infill_density",
+    "sparse_infill_pattern",
+    "enable_support",
+    "support_type",
+    "support_on_build_plate_only",
+    "support_threshold_angle",
+    "wall_loops",
+    "top_shell_layers",
+    "bottom_shell_layers",
+    "seam_position",
+    "ironing_type",
+    "outer_wall_speed",
+    "inner_wall_speed",
+    "sparse_infill_speed",
+    "internal_solid_infill_speed",
+    "top_surface_speed",
+    "initial_layer_speed",
+    "brim_type",
+    "brim_width",
+    "raft_layers",
+    "skirt_loops",
+}
+AI_ASSISTANT = None if PUBLIC_EDITION else AIAssistant()
+
+
+def _ai_options():
+    return {
+        "machines": list(CORE.app.machine_display),
+        "materials": [
+            value[0] for value in CORE.SliceApp.MATERIAL_INFO.values()
+        ],
+        "beds": [
+            "Textured PEI Plate",
+            "Cool Plate",
+            "High Temp Plate",
+            "Engineering Plate",
+        ],
+    }
+
+
+def _orca_native_enabled():
+    return os.environ.get(ORCA_NATIVE_ENV, "").strip() == "1"
+
+
+def _orca_override_values(settings, command):
+    values = {}
+    layer_height = str(settings.get("layerHeight") or "").strip()
+    if layer_height:
+        values["layer_height"] = layer_height
+    infill = str(settings.get("infill") or "").strip()
+    if infill:
+        values["sparse_infill_density"] = infill.rstrip("%") + "%"
+    pattern = str(settings.get("pattern") or "").strip()
+    if pattern:
+        values["sparse_infill_pattern"] = pattern
+    support = str(settings.get("supportMode") or "").strip()
+    if support == "off":
+        values["enable_support"] = 0
+    elif support:
+        values["enable_support"] = 1
+        if support.startswith("tree"):
+            values["support_type"] = "tree(auto)"
+            values["support_on_build_plate_only"] = (
+                1 if support == "tree_plate" else 0
+            )
+        elif support in ("normal", "tree_all", "tree_plate"):
+            values["support_type"] = "normal(auto)"
+    if settings.get("hideSeam"):
+        values["seam_position"] = "nearest"
+    if settings.get("topIroning"):
+        values["ironing_type"] = "topmost"
+    try:
+        index = command.index("--process-override")
+        override = str(command[index + 1] or "")
+    except (ValueError, IndexError):
+        override = ""
+    for item in override.split(";"):
+        if "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if key in ORCA_PROCESS_KEYS:
+            values[key] = value.strip()
+    return values
+
+
+def _native_output_path(models, output_dir, output_mode):
+    suffix = "_摆盘.3mf" if output_mode == "3mf" else "_切片.gcode.3mf"
+    if len(models) == 1:
+        stem = os.path.splitext(os.path.basename(models[0]))[0]
+    else:
+        stem = "批量切片_%d文件" % len(models)
+    return os.path.join(output_dir, stem + suffix)
+
+
+def _orca_request_for(
+    *,
+    models,
+    output,
+    output_mode,
+    command,
+    settings,
+    quantities=None,
+):
+    hardware = CORE._selected_hardware(settings)
+    output_format = "3mf" if output_mode == "3mf" else "gcode"
+    request_models = [
+        os.path.abspath(str(path))
+        for path in models
+    ]
+    clone_count = max(1, int(settings.get("clone") or 1))
+    auto_arrange = bool(settings.get("autoArrange", True))
+    orientation = bool(settings.get("orientation", True))
+    request_quantities = list(quantities or [])
+    direct_exact_export = False
+    silhouette_clone_supported = False
+    if (
+        str(settings.get("layoutMode") or "") == "fill"
+        and clone_count > 1
+        and len(request_models) == 1
+        and request_models[0].lower().endswith(".3mf")
+    ):
+        try:
+            import layout_preview
+
+            silhouette_clone_supported = bool(
+                layout_preview.can_fill_single_model(request_models[0])
+            )
+        except Exception:
+            silhouette_clone_supported = False
+    if silhouette_clone_supported:
+        prepared = TASKS._prepare_orca_clone_model(
+            Path(request_models[0]).resolve(),
+            clone_count,
+            hardware["machine"],
+        )
+        request_models = [str(prepared)]
+        clone_count = 1
+        request_quantities = []
+        auto_arrange = False
+        orientation = False
+        direct_exact_export = output_format == "3mf"
+    preserve_project = bool(
+        len(request_models) == 1
+        and request_models[0].lower().endswith(".3mf")
+        and isinstance(settings.get("parameterPolicy"), dict)
+        and str(settings["parameterPolicy"].get("mode") or "") in (
+            "file", "custom",
+        )
+    )
+    return {
+        "models": request_models,
+        "output": os.path.abspath(output),
+        "outputFormat": output_format,
+        "clone": clone_count,
+        "quantities": request_quantities,
+        "machine": hardware["machine"],
+        "material": str(settings.get("material") or "PLA"),
+        "layerHeight": str(settings.get("layerHeight") or ""),
+        "bedType": str(
+            hardware.get("bed")
+            or settings.get("bedType")
+            or ""
+        ),
+        "autoArrange": auto_arrange,
+        "orientation": orientation,
+        "strictNative": silhouette_clone_supported,
+        "directExactExport": direct_exact_export,
+        "spacing": (
+            2.0
+            if str(settings.get("layoutMode") or "") == "fill"
+            else 3.0
+        ),
+        "preserveProject": preserve_project,
+        "values": _orca_override_values(settings, command),
+    }
+
+
+def _attach_orca_request(
+    spec,
+    *,
+    mode,
+    models,
+    settings,
+    batch_items=None,
+):
+    if not _orca_native_enabled():
+        return spec
+    models = [
+        os.path.abspath(str(path)) for path in models
+        if str(path).lower().endswith((".3mf", ".stl", ".step", ".stp"))
+    ]
+    if not models:
+        return spec
+    combined_batch = bool(
+        mode == "batch"
+        and settings.get("batchOutputMode") == "combined"
+    )
+    output_mode = (
+        "3mf"
+        if combined_batch or settings.get("outputMode") == "3mf"
+        else "gcode"
+    )
+    output_dir = str(spec.get("outputDir") or "")
+    commands = spec.get("commands") or []
+    outputs = spec.get("outputs") or []
+
+    if mode == "multicolor":
+        if output_mode != "gcode":
+            return spec
+        plan_dirs = list(
+            spec.get("planDirs")
+            or ([spec.get("outputDir")] if spec.get("outputDir") else [])
+        )
+        if not plan_dirs:
+            return spec
+        requests = []
+        for index, plan_dir in enumerate(plan_dirs):
+            source = models[index] if index < len(models) else models[0]
+            stem = os.path.splitext(os.path.basename(source))[0]
+            requests.append({
+                "modelGlob": os.path.join(
+                    plan_dir, "2_继续编辑_*.3mf"),
+                "output": os.path.join(
+                    plan_dir, stem + "_多色原生切片.gcode.3mf"),
+                "outputFormat": "gcode",
+                "machine": CORE._selected_hardware(settings)["machine"],
+                "material": str(settings.get("material") or "PLA"),
+                "layerHeight": str(settings.get("layerHeight") or ""),
+                "autoArrange": False,
+                "orientation": False,
+                "multiMaterial": True,
+                "strictNative": True,
+                "preserveProject": True,
+                "clone": 1,
+                "quantities": [],
+                "spacing": 3.0,
+                "values": {},
+            })
+        spec["orcaAfter"] = requests
+        return spec
+
+    if commands and outputs and len(commands) == len(outputs):
+        requests = []
+        for index, (command, output) in enumerate(zip(commands, outputs)):
+            source = models[index] if index < len(models) else models[0]
+            quantity = 1
+            if batch_items and index < len(batch_items):
+                quantity = max(1, int(batch_items[index].get("quantity") or 1))
+            request = _orca_request_for(
+                models=[source],
+                output=output,
+                output_mode=output_mode,
+                command=command,
+                settings=settings,
+                quantities=[quantity],
+            )
+            request["preserveProject"] = bool(
+                source.lower().endswith(".3mf")
+                and isinstance(settings.get("parameterPolicy"), dict)
+                and str(settings["parameterPolicy"].get("mode") or "")
+                in ("file", "custom")
+            )
+            requests.append(request)
+        spec["orcaRequests"] = requests
+        return spec
+
+    output = str(spec.get("output") or "").strip()
+    if not output:
+        output = _native_output_path(models, output_dir, output_mode)
+    quantities = [
+        max(1, int(item.get("quantity") or 1))
+        for item in (batch_items or [])
+    ]
+    if len(quantities) != len(models):
+        quantities = []
+    request = _orca_request_for(
+        models=models,
+        output=output,
+        output_mode=output_mode,
+        command=spec.get("command") or [],
+        settings=settings,
+        quantities=quantities,
+    )
+    request["multiMaterial"] = mode == "multicolor"
+    spec["orcaRequest"] = request
+    return spec
 
 
 def _cleanup_upload_sessions(root=None):
@@ -233,7 +536,8 @@ def _import_job(session: Path, target: Path):
             raise ValueError(f"{name} 不是完整的 3MF 工程")
         try:
             import unpack_3mf
-            info = unpack_3mf.project_filament_info(str(target))
+            info = unpack_3mf.project_filament_info(
+                str(target), deep=False)
             merge_parts = unpack_3mf.count_printable_parts(str(target))
             classes = info.get("color_classes") or []
             if len(classes) == 1:
@@ -283,6 +587,35 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
+    def _send_file(self, path):
+        path = Path(path)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(path.stat().st_size))
+        self.send_header(
+            "Content-Disposition",
+            "attachment; filename*=UTF-8''%s" % quote(path.name),
+        )
+        origin = self.headers.get("Origin", "")
+        if origin and _is_local_origin(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.end_headers()
+        with path.open("rb") as handle:
+            shutil.copyfileobj(handle, self.wfile)
+
+    def _send_bytes(self, body, content_type="application/octet-stream"):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        origin = self.headers.get("Origin", "")
+        if origin and _is_local_origin(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
     def _guard_request(self):
         """Block cross-site webpages and DNS rebinding from calling local APIs."""
         origin = self.headers.get("Origin", "")
@@ -311,10 +644,116 @@ class Handler(BaseHTTPRequestHandler):
             available, reason = ocr.available()
             self._send(200, {"ok": available, "reason": reason})
             return
+        if path == "/api/result-file":
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            task_id = (query.get("task") or [""])[0]
+            kind = (query.get("kind") or [""])[0]
+            if kind not in ("gcode", "editable"):
+                self._send(400, {"ok": False, "error": "未知结果类型"})
+                return
+            artifact = TASKS.artifact_path(task_id, kind)
+            if artifact is None:
+                self._send(404, {"ok": False, "error": "当前结果没有这个文件"})
+                return
+            self._send_file(artifact)
+            return
+        if path == "/api/result-bundle":
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            task_id = (query.get("task") or [""])[0]
+            kind = (query.get("kind") or [""])[0]
+            if kind not in ("gcode", "editable"):
+                self._send(400, {"ok": False, "error": "未知结果类型"})
+                return
+            artifact = TASKS.artifact_bundle(task_id, kind)
+            if artifact is None:
+                self._send(404, {"ok": False, "error": "当前结果没有可打包文件"})
+                return
+            self._send_file(artifact)
+            return
+        if path == "/api/result-gcode":
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            task_id = (query.get("task") or [""])[0]
+            try:
+                plate = max(1, int((query.get("plate") or ["1"])[0]))
+            except ValueError:
+                self._send(400, {"ok": False, "error": "盘号无效"})
+                return
+            body = TASKS.gcode_bytes(task_id, plate)
+            if body is None:
+                self._send(404, {"ok": False, "error": "当前结果没有 G-code"})
+                return
+            self._send_bytes(body, "text/plain; charset=utf-8")
+            return
+        if path == "/api/result-toolpath":
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            task_id = (query.get("task") or [""])[0]
+            try:
+                plate = max(1, int((query.get("plate") or ["1"])[0]))
+                layer = int((query.get("layer") or ["-1"])[0])
+            except ValueError:
+                self._send(400, {"ok": False, "error": "预览层参数无效"})
+                return
+            payload = TASKS.toolpath_preview(task_id, plate, layer)
+            if payload is None:
+                self._send(404, {"ok": False, "error": "当前结果没有 G-code"})
+                return
+            self._send(200, {"ok": True, **payload})
+            return
+        if path == "/api/result-toolpath-buffer":
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            task_id = (query.get("task") or [""])[0]
+            try:
+                plate = max(1, int((query.get("plate") or ["1"])[0]))
+            except ValueError:
+                self._send(400, {"ok": False, "error": "盘号无效"})
+                return
+            try:
+                buffer_path = TASKS.toolpath_buffer(task_id, plate)
+            except Exception:  # noqa: BLE001
+                log_exception("预览", "生成 GPU 刀路缓冲失败")
+                self._send(500, {"ok": False, "error": "生成刀路预览失败"})
+                return
+            if buffer_path is None:
+                self._send(404, {"ok": False, "error": "当前结果没有 G-code"})
+                return
+            self._send_file(buffer_path)
+            return
         if path == "/api/state":
             self._send(200, {"ok": True, **TASKS.snapshot()})
             return
+        if path == "/api/layout-validation/state":
+            self._send(200, {
+                "ok": True,
+                **VALIDATIONS.snapshot(),
+            })
+            return
         if path == "/api/config":
+            layout_mode = str(
+                CORE.app.cfg.get("layout_mode") or "compact")
+            valid_layout_modes = ("original", "fill", "compact", "support")
+            if layout_mode not in valid_layout_modes:
+                layout_mode = "compact"
+            raw_layout_modes = CORE.app.cfg.get("layout_modes")
+            layout_modes_migrated = isinstance(raw_layout_modes, dict)
+            layout_modes = (
+                dict(raw_layout_modes)
+                if layout_modes_migrated
+                else {}
+            )
+            for workspace_mode in (
+                "workbench",
+                "batch",
+                "multicolor",
+                "figurine",
+            ):
+                value = layout_modes.get(workspace_mode)
+                if value not in valid_layout_modes:
+                    layout_modes.pop(workspace_mode, None)
             self._send(
                 200,
                 {
@@ -328,15 +767,47 @@ class Handler(BaseHTTPRequestHandler):
                     "process": CORE.app.cfg.get("process", ""),
                     "filament": CORE.app.cfg.get("filament", ""),
                     "bed": CORE.app.cfg.get("bed", "Textured PEI Plate"),
+                    "layoutMode": layout_mode,
+                    "layoutModes": layout_modes,
+                    "layoutModeNeedsMigration": not layout_modes_migrated,
                     "outputDir": CORE.app.cfg.get(
                         "output_dir",
                         os.path.join(os.path.expanduser("~"), "Desktop", "切片文件"),
                     ),
+                    "toolbox": {
+                        "hideSeam": bool(
+                            (CORE.app.cfg.get("toolbox") or {}).get(
+                                "hide_z_seam"
+                            )
+                        ),
+                        "topIroning": bool(
+                            (CORE.app.cfg.get("toolbox") or {}).get(
+                                "top_ironing"
+                            )
+                        ),
+                        "smoothCoefficient": str(
+                            (CORE.app.cfg.get("toolbox") or {}).get(
+                                "smooth_coefficient"
+                            )
+                            or ""
+                        ),
+                    },
                 },
             )
             return
         if path == "/api/meta":
             self._send(200, {"ok": True, **CORE.metadata()})
+            return
+        if path == "/api/ai/config":
+            if PUBLIC_EDITION:
+                self._send(403, {"ok": False, "error": "公开版不提供 AI 助手"})
+                return
+            self._send(200, {"ok": True, **AI_ASSISTANT.public_config()})
+            return
+        if path == "/api/onboarding":
+            from service import onboarding_state
+
+            self._send(200, {"ok": True, **onboarding_state()})
             return
         if path == "/api/logs":
             self._send(
@@ -363,6 +834,9 @@ class Handler(BaseHTTPRequestHandler):
         parsed_request = urlparse(self.path)
         request_path = parsed_request.path
         request_query = parse_qs(parsed_request.query)
+        if PUBLIC_EDITION and request_path.startswith("/api/ai/"):
+            self._send(403, {"ok": False, "error": "公开版不提供 AI 助手"})
+            return
         if self.path == "/api/open-pet":
             if PUBLIC_EDITION:
                 self._send(
@@ -386,6 +860,54 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True, "mode": "desktop"})
             except OSError as exc:
                 self._send(500, {"ok": False, "error": str(exc)[:160]})
+            return
+        if request_path == "/api/ai/config":
+            try:
+                payload = self._read_json(1024 * 1024)
+                config = AI_ASSISTANT.save_config(payload)
+                self._send(200, {"ok": True, **config})
+            except AIConfigError as exc:
+                self._send(400, {"ok": False, "error": str(exc)[:240]})
+            except Exception as exc:  # noqa: BLE001
+                log_exception("AI", "保存 AI 助手设置失败")
+                self._send(500, {
+                    "ok": False,
+                    "error": ("保存 AI 设置失败：" + str(exc))[:240],
+                })
+            return
+        if request_path == "/api/ai/test":
+            try:
+                result = AI_ASSISTANT.test_connection()
+                self._send(200, result)
+            except AIConfigError as exc:
+                self._send(400, {"ok": False, "error": str(exc)[:240]})
+            except AIProviderError as exc:
+                self._send(502, {"ok": False, "error": str(exc)[:300]})
+            except Exception as exc:  # noqa: BLE001
+                log_exception("AI", "AI 连接测试失败")
+                self._send(500, {
+                    "ok": False,
+                    "error": ("AI 连接测试失败：" + str(exc))[:240],
+                })
+            return
+        if request_path == "/api/ai/assistant":
+            try:
+                payload = self._read_json(1024 * 1024)
+                result = AI_ASSISTANT.assistant(
+                    payload,
+                    _ai_options(),
+                )
+                self._send(200, result)
+            except (AIConfigError, AIResponseError) as exc:
+                self._send(422, {"ok": False, "error": str(exc)[:300]})
+            except AIProviderError as exc:
+                self._send(502, {"ok": False, "error": str(exc)[:300]})
+            except Exception as exc:  # noqa: BLE001
+                log_exception("AI", "AI 参数建议失败")
+                self._send(500, {
+                    "ok": False,
+                    "error": ("AI 参数建议失败：" + str(exc))[:240],
+                })
             return
         if self.path == "/api/parse":
             try:
@@ -418,6 +940,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 session = UPLOAD_ROOT / uuid.uuid4().hex
                 session.mkdir(parents=True, exist_ok=False)
+                if not _orca_native_enabled():
+                    TASKS.warm_slice_worker()
                 self._send(200, {"ok": True, "sessionId": session.name})
             except Exception as exc:  # noqa: BLE001
                 log_exception("导入", "创建导入会话失败")
@@ -607,6 +1131,16 @@ class Handler(BaseHTTPRequestHandler):
                     output_dir=os.path.abspath(str(payload.get("outputDir") or "")),
                     batch_items=payload.get("batchItems") or [],
                 )
+                spec = _attach_orca_request(
+                    spec,
+                    mode=str(payload.get("mode") or "workbench"),
+                    models=[
+                        os.path.abspath(str(path))
+                        for path in payload.get("models", [])
+                    ],
+                    settings=payload.get("settings") or {},
+                    batch_items=payload.get("batchItems") or [],
+                )
                 CORE.persist_settings(
                     os.path.abspath(str(payload.get("outputDir") or "")),
                     payload.get("settings") or {},
@@ -621,6 +1155,86 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True, "taskId": task_id, **TASKS.snapshot()})
             except Exception as exc:  # noqa: BLE001
                 log_exception("切片", "启动切片接口失败")
+                self._send(400, {"ok": False, "error": str(exc)[:240]})
+            return
+        if self.path == "/api/layout-preview":
+            try:
+                payload = self._read_json(4 * 1024 * 1024)
+                preview = CORE.preview_layout(
+                    mode=str(payload.get("mode") or "workbench"),
+                    models=payload.get("models") or [],
+                    settings=payload.get("settings") or {},
+                    batch_items=payload.get("batchItems") or [],
+                    include_meshes=bool(
+                        payload.get("includeMeshes", True)),
+                    fast_layout=bool(
+                        payload.get("fastLayout", False)),
+                )
+                self._send(200, {"ok": True, **preview})
+            except Exception as exc:  # noqa: BLE001
+                log_exception("布局", "快速俯视预览失败")
+                self._send(400, {"ok": False, "error": str(exc)[:240]})
+            return
+        if self.path == "/api/layout-candidates":
+            try:
+                payload = self._read_json(4 * 1024 * 1024)
+                candidates = CORE.preview_layout_candidates(
+                    mode=str(payload.get("mode") or "workbench"),
+                    models=payload.get("models") or [],
+                    settings=payload.get("settings") or {},
+                    batch_items=payload.get("batchItems") or [],
+                )
+                self._send(200, candidates)
+            except Exception as exc:  # noqa: BLE001
+                log_exception("布局", "生成摆盘候选失败")
+                self._send(400, {"ok": False, "error": str(exc)[:240]})
+            return
+        if self.path == "/api/layout-mode":
+            try:
+                payload = self._read_json(1024 * 1024)
+                layout_modes = CORE.persist_layout_mode(
+                    str(payload.get("mode") or ""),
+                    str(payload.get("layoutMode") or ""),
+                )
+                self._send(200, {
+                    "ok": True,
+                    "layoutModes": layout_modes,
+                })
+            except Exception as exc:  # noqa: BLE001
+                log_exception("布局", "保存摆盘方案偏好失败")
+                self._send(400, {"ok": False, "error": str(exc)[:240]})
+            return
+        if self.path == "/api/layout-validation/start":
+            try:
+                payload = self._read_json(1024 * 1024)
+                task_id = str(payload.get("taskId") or "")
+                artifact = TASKS.artifact_path(task_id, "editable")
+                if artifact is None:
+                    raise ValueError("可编辑工程尚未落盘")
+                result = VALIDATIONS.start(task_id, artifact)
+                self._send(200, {"ok": True, **result})
+            except Exception as exc:  # noqa: BLE001
+                log_exception("校验", "启动后台布局校验失败")
+                self._send(400, {"ok": False, "error": str(exc)[:240]})
+            return
+        if self.path == "/api/layout-validation/cancel":
+            self._send(200, {
+                "ok": True,
+                "cancelled": VALIDATIONS.cancel(),
+                **VALIDATIONS.snapshot(),
+            })
+            return
+        if self.path == "/api/onboarding/ack":
+            try:
+                payload = self._read_json(1024 * 1024)
+                from service import acknowledge_onboarding
+
+                state = acknowledge_onboarding(
+                    str(payload.get("version") or "")
+                )
+                self._send(200, {"ok": True, **state})
+            except Exception as exc:  # noqa: BLE001
+                log_exception("指引", "确认使用指引失败")
                 self._send(400, {"ok": False, "error": str(exc)[:240]})
             return
         if self.path == "/api/cancel":
